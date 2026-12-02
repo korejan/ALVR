@@ -81,10 +81,10 @@ fn patch_rpath(lib_dir: &Path) {
 
 pub fn extract_ffmpeg_windows() -> std::path::PathBuf {
     let download_path = afs::deps_dir().join("windows");
-    let ffmpeg_path = download_path.join("ffmpeg-n9.0-latest-win64-gpl-shared-9.0");
+    let ffmpeg_path = download_path.join("ffmpeg-n9.1-latest-win64-gpl-shared-9.1");
     if !ffmpeg_path.exists() {
         download_and_extract_zip(
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip",
             &download_path,
         );
     }
