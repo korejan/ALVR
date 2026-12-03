@@ -87,6 +87,7 @@ pub fn extract_ffmpeg_windows() -> std::path::PathBuf {
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip",
             &download_path,
         );
+        assert!(ffmpeg_path.exists(), "FFmpeg extraction failed");
     }
 
     ffmpeg_path

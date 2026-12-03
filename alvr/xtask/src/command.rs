@@ -65,6 +65,7 @@ pub fn run_without_shell(cmd: &str, args: &[&str]) -> Result<(), Box<dyn Error>>
     );
     let output = Command::new(cmd)
         .args(args)
+        .env_remove("PSModulePath")
         .stdout(Stdio::inherit())
         .spawn()?
         .wait_with_output()?;
@@ -106,6 +107,7 @@ pub fn unzip(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
         run_without_shell(
             "powershell",
             &[
+                "$ErrorActionPreference='Stop';",
                 "Expand-Archive",
                 &source.to_string_lossy(),
                 &destination.to_string_lossy(),
