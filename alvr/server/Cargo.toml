@@ -1,6 +1,6 @@
 [package]
 name = "alvr_server"
-version = "18.29.0"
+version = "18.30.0"
 authors = ["alvr-org", "polygraphene", "Valve Corporation"]
 license = "MIT"
 edition = "2024"
@@ -51,7 +51,7 @@ reqwest = "0.13"
 tokio-tungstenite = "0.30"
 bytemuck = "1"
 # Graphics
-wgpu = "30"
+wgpu = "31"
 winit = "0.30" # needed to get the screen size
 # Browser interop
 tempfile = "3"
