@@ -41,6 +41,11 @@ void PoseHistory::OnPoseUpdated(const TrackingInfo &info) {
 	}
 }
 
+void PoseHistory::Clear() {
+	std::unique_lock lock(m_mutex);
+	m_poseBuffer.clear();
+}
+
 std::optional<PoseHistory::TrackingHistoryFrame> PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t &pose) const
 {
 	std::shared_lock lock(m_mutex);

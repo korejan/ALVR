@@ -21,6 +21,10 @@ public:
 
 	void FECSend(uint8_t *buf, uint32_t len, uint64_t targetTimestampNs, uint64_t videoFrameIndex);
 	void SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTimestampNs);
+	// Start/end of a client connection. This object and the encoder thread outlive connections,
+	// so per-client state is reset here, on the connection thread while no network tasks run.
+	void OnStreamStart();
+	void OnStreamStop();
  	void ProcessTimeSync(const TimeSync &data);
 	float GetPoseTimeOffset();
 	void OnFecFailure();
@@ -33,7 +37,7 @@ public:
 	uint64_t m_RTT = 0;
 	int64_t m_TimeDiff = 0;
 
-	TimeSync m_reportedStatistics;
+	TimeSync m_reportedStatistics{};
 	uint64_t m_lastFecFailure = 0;
 	static const uint64_t CONTINUOUS_FEC_FAILURE = 60 * 1000 * 1000;
 	static const int INITIAL_FEC_PERCENTAGE = 5;

@@ -16,6 +16,7 @@ public:
 	};
 
 	void OnPoseUpdated(const TrackingInfo &info);
+	void Clear();
 
 	std::optional<TrackingHistoryFrame> GetBestPoseMatch(const vr::HmdMatrix34_t &pose) const;
 	// Return the most recent pose known at the given timestamp

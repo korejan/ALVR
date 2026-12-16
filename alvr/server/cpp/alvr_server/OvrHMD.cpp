@@ -386,11 +386,15 @@ void OvrHmd::StartStreaming() {
     SetUserPresence(true);
 
     if (m_streamComponentsInitialized) {
+        // New connection to the encoder and listener that are already running.
+        m_poseHistory->Clear();
+        m_Listener->OnStreamStart();
         return;
     }
 
     // create listener
     m_Listener.reset(new ClientConnection());
+    m_Listener->OnStreamStart();
 
     // Spin up a separate thread to handle the overlapped encoding/transmit step.
     if (IsHMD()) {
@@ -429,6 +433,10 @@ void OvrHmd::StartStreaming() {
 
 void OvrHmd::StopStreaming() {
     SetUserPresence(false);
+
+    if (auto listener = m_Listener) {
+        listener->OnStreamStop();
+    }
 }
 
 void OvrHmd::SetViewsConfig(const ViewsConfigData &config) {
