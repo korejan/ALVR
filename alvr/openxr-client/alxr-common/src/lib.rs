@@ -772,5 +772,6 @@ pub extern "C" fn set_waiting_next_idr(waiting: bool) {
 }
 
 pub extern "C" fn request_idr() {
-    IDR_REQUEST_NOTIFIER.notify_waiters();
+    // notify_one keeps the request if the IDR send loop is not waiting yet (the first keyframe).
+    IDR_REQUEST_NOTIFIER.notify_one();
 }
