@@ -28,7 +28,7 @@ rand = "0.10"
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time", "test-util"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 rcgen = "0.14"

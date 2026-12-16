@@ -1,0 +1,8 @@
+# Untested, lost on reboot: send the stream (to UDP port 9944) as best-effort, not EF.
+# Enable: sudo nft -f tools/alvr-dscp-test.nft  Disable: sudo nft delete table ip alvr_dscp_test
+table ip alvr_dscp_test {
+  chain out {
+    type filter hook output priority mangle; policy accept;
+    udp dport 9944 counter ip dscp set cs0
+  }
+}
