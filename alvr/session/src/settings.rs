@@ -307,7 +307,7 @@ pub enum AudioDeviceId {
     Index(u64),
 }
 
-#[derive(SettingsSchema, Serialize, Deserialize)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioConfig {
     #[schema(min = 0, max = 200)]

@@ -158,8 +158,9 @@ async fn connection_pipeline(
         } => pair
     };
 
+    let microphone_sample_rate = audio::get_input_sample_rate();
     let mut headset_info = headset_info.clone();
-    headset_info.microphone_sample_rate = audio::get_input_sample_rate().unwrap_or(0);
+    headset_info.microphone_sample_rate = microphone_sample_rate.as_ref().copied().unwrap_or(0);
     println!(
         "Microphone sample rate: {}",
         headset_info.microphone_sample_rate
@@ -583,7 +584,7 @@ async fn connection_pipeline(
             Box::pin(future::pending())
         } else {
             let game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO).await?;
-            Box::pin(audio::play_audio_loop(
+            Box::pin(audio::game_audio_loop(
                 config_packet.game_audio_sample_rate,
                 _desc.config,
                 game_audio_receiver,
@@ -596,7 +597,10 @@ async fn connection_pipeline(
     let microphone_loop: BoxFuture<_> = if let Switch::Enabled(_config) = settings.audio.microphone
     {
         let microphone_sender = stream_socket.request_stream(AUDIO).await?;
-        Box::pin(audio::record_audio_loop(microphone_sender))
+        Box::pin(audio::microphone_loop(
+            microphone_sample_rate,
+            microphone_sender,
+        ))
     } else {
         Box::pin(future::pending())
     };

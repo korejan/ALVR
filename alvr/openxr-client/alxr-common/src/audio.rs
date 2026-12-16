@@ -1,3 +1,56 @@
+use alvr_audio::{DEVICE_RETRY_INTERVAL, log_failure};
+use alvr_common::prelude::*;
+use alvr_session::AudioConfig;
+use alvr_sockets::{StreamReceiver, StreamSender};
+use std::thread;
+use tokio::{
+    sync::oneshot,
+    time::{self, Instant},
+};
+
+/// Sends the microphone, or nothing while it cannot be opened. Ends when it comes back with another
+/// sample rate than the server was told, which takes a new connection.
+pub async fn microphone_loop(told_rate: StrResult<u32>, mut sender: StreamSender<()>) -> StrResult {
+    let mut last_failure = String::new();
+    let agreed_rate = told_rate.as_ref().ok().copied();
+    let mut sample_rate = told_rate;
+    loop {
+        let start = Instant::now();
+        let recording = match sample_rate {
+            Ok(rate) if agreed_rate == Some(rate) => record_audio_loop(rate, &mut sender).await,
+            Ok(rate) => {
+                warn!("Microphone sample rate is now {rate} Hz, reconnecting");
+                return Ok(());
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(failure) = recording {
+            log_failure("Microphone", start.elapsed(), failure, &mut last_failure);
+        }
+
+        time::sleep_until(start + DEVICE_RETRY_INTERVAL).await;
+        sample_rate = query_input_sample_rate().await;
+    }
+}
+
+// On its own thread: this can take half a second, which would hold up the sockets.
+async fn query_input_sample_rate() -> StrResult<u32> {
+    let (sender, receiver) = oneshot::channel();
+    thread::spawn(move || sender.send(get_input_sample_rate()).ok());
+    trace_err!(receiver.await)?
+}
+
+pub async fn game_audio_loop(
+    sample_rate: u32,
+    config: AudioConfig,
+    mut receiver: StreamReceiver<()>,
+) -> StrResult {
+    let play = async move |receiver: &mut StreamReceiver<()>| {
+        play_audio_loop(sample_rate, config, receiver).await
+    };
+    alvr_audio::play_with_retries("Game audio", &mut receiver, play).await
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use alvr_common::prelude::*;
@@ -13,6 +66,7 @@ mod android {
         collections::VecDeque,
         sync::{Arc, mpsc as smpsc},
         thread,
+        time::Duration,
     };
     use tokio::sync::mpsc as tmpsc;
 
@@ -20,9 +74,37 @@ mod android {
     // 10ms at 48kHz = 480 frames = 960 bytes, which fits well under the network MTU.
     const MIC_BATCH_MS: u32 = 10;
 
+    // Ample for Oboe's error thread to start or return. It can use a plain pointer to the stream,
+    // which must not be dropped before (see AudioStreamBuilder::openStreamInternal).
+    const ERROR_THREAD_TIME: Duration = Duration::from_millis(50);
+
+    // Runs the stream until `shutdown` is closed. `error_handling` gets a message from each of its
+    // two error callbacks.
+    fn run_stream(
+        stream: &mut impl AudioStream,
+        shutdown: smpsc::Receiver<()>,
+        error_handling: smpsc::Receiver<()>,
+    ) -> StrResult {
+        let started = trace_err!(stream.start());
+        if started.is_ok() {
+            shutdown.recv().ok();
+        }
+
+        // Note: Oboe crahes if stream.stop() is NOT called on AudioPlayer
+        // This call gets stuck if the headset goes to sleep, but finishes when the headset wakes up
+        stream.stop_with_timeout(0).ok();
+        if error_handling.recv_timeout(ERROR_THREAD_TIME).is_ok() {
+            error_handling.recv().ok();
+            thread::sleep(ERROR_THREAD_TIME);
+        }
+
+        started
+    }
+
     struct RecorderCallback {
-        sender: tmpsc::UnboundedSender<SenderBuffer<()>>,
+        sender: tmpsc::UnboundedSender<StrResult<SenderBuffer<()>>>,
         recycle_receiver: smpsc::Receiver<SenderBuffer<()>>,
+        error_handling: smpsc::Sender<()>,
     }
 
     impl AudioInputCallback for RecorderCallback {
@@ -40,9 +122,19 @@ mod android {
                 .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, data.len()).unwrap());
             // encode() clears buffer and returns lock to payload portion
             buffer.encode(&()).unwrap().extend_from_slice(data);
-            self.sender.send(buffer).ok();
+            self.sender.send(Ok(buffer)).ok();
 
             DataCallbackResult::Continue
+        }
+
+        fn on_error_before_close(&mut self, _: &mut dyn AudioInputStreamSafe, _: oboe::Error) {
+            self.error_handling.send(()).ok();
+        }
+
+        fn on_error_after_close(&mut self, _: &mut dyn AudioInputStreamSafe, error: oboe::Error) {
+            let message = fmt_e!("Error while recording audio: {error:?}");
+            self.sender.send(message).ok();
+            self.error_handling.send(()).ok();
         }
     }
 
@@ -65,52 +157,53 @@ mod android {
         Ok(stream.get_sample_rate() as u32)
     }
 
-    pub async fn record_audio_loop(mut sender: StreamSender<()>) -> StrResult {
+    pub async fn record_audio_loop(sample_rate: u32, sender: &mut StreamSender<()>) -> StrResult {
         let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
-        let (data_sender, mut data_receiver) = tmpsc::unbounded_channel::<SenderBuffer<()>>();
+        let (data_sender, mut data_receiver) = tmpsc::unbounded_channel();
         let (recycle_sender, recycle_receiver) =
             smpsc::sync_channel::<SenderBuffer<()>>(alvr_audio::MAX_RECYCLED_BUFFERS);
 
-        // Query the actual sample rate from the device
-        let actual_sample_rate = get_input_sample_rate()?;
+        let batch_frames_count = (sample_rate * MIC_BATCH_MS / 1000) as i32;
 
-        // Calculate batch size in frames based on the actual sample rate
-        let batch_frames_count = (actual_sample_rate * MIC_BATCH_MS / 1000) as i32;
-
-        thread::spawn(move || -> StrResult {
+        let (error_sender, error_receiver) = smpsc::channel();
+        let callback_sender = data_sender.clone();
+        let thread_callback = move || -> StrResult {
             let mut stream = trace_err!(
                 get_input_audio_stream_builder()
                     .set_frames_per_callback(batch_frames_count)
                     .set_callback(RecorderCallback {
-                        sender: data_sender,
+                        sender: callback_sender,
                         recycle_receiver,
+                        error_handling: error_sender,
                     })
                     .open_stream()
             )?;
 
-            trace_err!(stream.start())?;
+            let device_rate = stream.get_sample_rate() as u32;
+            if device_rate != sample_rate {
+                return fmt_e!(
+                    "The sample rate is now {device_rate} Hz instead of {sample_rate} Hz"
+                );
+            }
 
-            shutdown_receiver.recv().ok();
-
-            // This call gets stuck if the headset goes to sleep, but finishes when the headset wakes up
-            stream.stop_with_timeout(0).ok();
-
-            Ok(())
+            run_stream(&mut stream, shutdown_receiver, error_receiver)
+        };
+        thread::spawn(move || {
+            if let Err(e) = thread_callback() {
+                data_sender.send(Err(e)).ok();
+            }
         });
 
         // Receive pre-filled buffers from callback, send over network, recycle
-        while let Some(mut buffer) = data_receiver.recv().await {
-            sender.send_buffer_ref(&mut buffer).await.ok();
-            recycle_sender.try_send(buffer).ok(); // One too many is freed here.
-        }
-
-        Ok(())
+        alvr_audio::send_recorded_samples_loop(&mut data_receiver, recycle_sender, sender).await
     }
 
     struct PlayerCallback {
         sample_buffer: Arc<Mutex<VecDeque<f32>>>,
         batch_frames_count: usize,
         temp_buffer: Vec<f32>,
+        failure_sender: tmpsc::UnboundedSender<String>,
+        error_handling: smpsc::Sender<()>,
     }
 
     impl AudioOutputCallback for PlayerCallback {
@@ -139,11 +232,21 @@ mod android {
 
             DataCallbackResult::Continue
         }
+
+        fn on_error_before_close(&mut self, _: &mut dyn AudioOutputStreamSafe, _: oboe::Error) {
+            self.error_handling.send(()).ok();
+        }
+
+        fn on_error_after_close(&mut self, _: &mut dyn AudioOutputStreamSafe, error: oboe::Error) {
+            let failure = format!("Error while playing audio: {error:?}");
+            self.failure_sender.send(failure).ok();
+            self.error_handling.send(()).ok();
+        }
     }
     pub async fn play_audio_loop(
         sample_rate: u32,
         config: AudioConfig,
-        mut receiver: StreamReceiver<()>,
+        receiver: &mut StreamReceiver<()>,
     ) -> StrResult {
         let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
         let average_buffer_frames_count =
@@ -153,8 +256,11 @@ mod android {
 
         // store the stream in a thread (because !Send) and extract the playback handle
         let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
-        thread::spawn({
+        let (failure_sender, mut failure_receiver) = tmpsc::unbounded_channel();
+        let (error_sender, error_receiver) = smpsc::channel();
+        let thread_callback = {
             let sample_buffer = Arc::clone(&sample_buffer);
+            let failure_sender = failure_sender.clone();
             move || -> StrResult {
                 let mut stream = trace_err!(
                     AudioStreamBuilder::default()
@@ -171,24 +277,23 @@ mod android {
                             sample_buffer,
                             batch_frames_count,
                             temp_buffer: Vec::with_capacity(batch_frames_count * 2),
+                            failure_sender,
+                            error_handling: error_sender,
                         })
                         .open_stream()
                 )?;
 
-                trace_err!(stream.start())?;
-
-                shutdown_receiver.recv().ok();
-
-                // Note: Oboe crahes if stream.stop() is NOT called on AudioPlayer
-                stream.stop_with_timeout(0).ok();
-
-                Ok(())
+                run_stream(&mut stream, shutdown_receiver, error_receiver)
+            }
+        };
+        thread::spawn(move || {
+            if let Err(e) = thread_callback() {
+                failure_sender.send(e).ok();
             }
         });
 
-        let (_failure_sender, mut failure_receiver) = tmpsc::unbounded_channel();
         alvr_audio::receive_samples_loop(
-            &mut receiver,
+            receiver,
             &mut failure_receiver,
             sample_buffer,
             2,
@@ -227,29 +332,27 @@ mod non_android {
 
     #[inline(always)]
     pub fn get_input_sample_rate() -> StrResult<u32> {
-        let device = get_input_audio_device()?;
-        Ok(alvr_audio::get_sample_rate(&device)? as u32)
+        alvr_audio::get_sample_rate(&get_input_audio_device()?)
     }
 
     #[inline(always)]
-    pub async fn record_audio_loop(mut sender: StreamSender<()>) -> StrResult {
+    pub async fn record_audio_loop(sample_rate: u32, sender: &mut StreamSender<()>) -> StrResult {
         let device = get_input_audio_device()?;
-        let sample_rate = alvr_audio::get_sample_rate(&device)?;
-        alvr_audio::record_audio_loop(device, 1, sample_rate, false, &mut sender).await
+        alvr_audio::record_audio_loop(device, 1, sample_rate, false, sender).await
     }
 
     #[inline(always)]
     pub async fn play_audio_loop(
         sample_rate: u32,
         config: AudioConfig,
-        mut receiver: StreamReceiver<()>,
+        receiver: &mut StreamReceiver<()>,
     ) -> StrResult {
         let device = AudioDevice::new(
             get_audio_backend(),
             AudioDeviceId::Default,
             AudioDeviceType::Output,
         )?;
-        alvr_audio::play_audio_loop(device, 2, sample_rate, config, &mut receiver).await
+        alvr_audio::play_audio_loop(device, 2, sample_rate, config, receiver).await
     }
 }
 #[cfg(not(target_os = "android"))]
