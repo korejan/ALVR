@@ -509,6 +509,18 @@ async fn connection_pipeline(
                 if packet.dropped_unread {
                     unsafe { crate::alxr_on_video_packets_skipped() };
                     crate::IDR_REQUEST_NOTIFIER.notify_one();
+                } else if !fec_enabled {
+                    // Without FEC nothing downstream notices a gap (the FEC queue does otherwise).
+
+                    // A late or duplicated frame is older than one already given to the decoder.
+                    if packet.is_late {
+                        continue;
+                    }
+                    // The same report as for a frame FEC could not repair: the server answers
+                    // it with a keyframe, no more often than its keyframe interval allows.
+                    if packet.had_packet_loss {
+                        crate::video_error_report_send();
+                    }
                 }
 
                 // Send again IDR packet every 2s in case it is missed
