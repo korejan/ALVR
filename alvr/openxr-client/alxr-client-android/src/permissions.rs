@@ -1,121 +1,132 @@
 #![cfg(target_os = "android")]
-use jni;
+use jni::objects::{JObject, JObjectArray, JString};
 use jni::{jni_sig, jni_str};
+use std::collections::HashSet;
 
-//
-// \brief Gets the internal name for an android permission.
-// \param[in] lJNIEnv a pointer to the JNI environment
-// \param[in] perm_name the name of the permission, e.g.,
-//   "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE".
-// \return a jstring with the internal name of the permission,
-//   to be used with android Java functions
-//   Context.checkSelfPermission() or Activity.requestPermissions()
-//
-fn android_permission_name<'a>(
-    perm_name: &str,
-    jni_env: &mut jni::Env<'a>,
-) -> jni::errors::Result<jni::objects::JValueOwned<'a>> {
-    // nested class permission in class android.Manifest,
-    // hence android 'slash' Manifest 'dollar' permission
-    let class_manifest_permission = jni_env.find_class(jni_str!("android/Manifest$permission"))?;
-    let field_name = jni::strings::JNIString::from(perm_name);
-    jni_env.get_static_field(
-        class_manifest_permission,
-        &field_name,
-        jni_sig!("Ljava/lang/String;"),
-    )
-}
+// Android SDK compile-time constants (PackageManager / PermissionInfo).
+const GET_PERMISSIONS: i32 = 0x1000;
+const PERMISSION_GRANTED: i32 = 0;
+const PROTECTION_DANGEROUS: i32 = 1;
 
-//
-// \brief Tests whether a permission is granted.
-// \param[in] app a pointer to the android app.
-// \param[in] perm_name the name of the permission, e.g.,
-//   "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE".
-// \retval true if the permission is granted.
-// \retval false otherwise.
-// \note Requires Android API level 23 (Marshmallow, May 2015)
-//
-fn android_has_permission<'a>(
-    activity: jni::sys::jobject,
-    perm_name: &str,
-    jni_env: &mut jni::Env<'a>,
-) -> jni::errors::Result<bool> {
-    let class_package_manager =
-        jni_env.find_class(jni_str!("android/content/pm/PackageManager"))?;
-    let permission_granted = jni_env
-        .get_static_field(
-            &class_package_manager,
-            jni_str!("PERMISSION_GRANTED"),
-            jni_sig!("I"),
-        )?
-        .i()?;
+const REQUESTED_PERMISSIONS: &[&str] = &[
+    "android.permission.RECORD_AUDIO",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.EYE_TRACKING",
+    "android.permission.EYE_TRACKING_FINE",
+    "android.permission.FACE_TRACKING",
+    "android.permission.HAND_TRACKING",
+    // "android.permission.SCENE_UNDERSTANDING",
+    "horizonos.permission.EYE_TRACKING",
+    "horizonos.permission.FACE_TRACKING",
+    "com.oculus.permission.EYE_TRACKING",
+    "com.oculus.permission.FACE_TRACKING",
+    "com.magicleap.permission.EYE_TRACKING",
+    "com.picovr.permission.HAND_TRACKING",
+    "com.picovr.permission.EYE_TRACKING",
+    // Re-enable when Pico runtime supports it.
+    // "com.picovr.permission.FACE_TRACKING",
+];
 
-    let maybe_custom_perm_name = if perm_name.contains('.') {
-        Some(jni_env.new_string(perm_name)?)
-    } else {
-        Option::None
-    };
-
-    let ls_perm = if maybe_custom_perm_name.is_none() {
-        android_permission_name(perm_name, jni_env)?
-    } else {
-        maybe_custom_perm_name.unwrap().into()
-    };
-    let activity_obj = unsafe { jni::objects::JObject::from_raw(&*jni_env, activity) };
-    let int_result = jni_env
+fn declared_permissions(
+    activity: &JObject,
+    package_manager: &JObject,
+    env: &mut jni::Env,
+) -> jni::errors::Result<HashSet<String>> {
+    let package_name = env
         .call_method(
-            &activity_obj,
-            jni_str!("checkSelfPermission"),
-            jni_sig!("(Ljava/lang/String;)I"),
-            &[(&ls_perm).into()],
+            activity,
+            jni_str!("getPackageName"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
         )?
-        .i()?;
+        .l()?;
 
-    Ok(int_result == permission_granted)
+    let package_info = env
+        .call_method(
+            package_manager,
+            jni_str!("getPackageInfo"),
+            jni_sig!("(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"),
+            &[(&package_name).into(), GET_PERMISSIONS.into()],
+        )?
+        .l()?;
+
+    let requested = env
+        .get_field(
+            &package_info,
+            jni_str!("requestedPermissions"),
+            jni_sig!("[Ljava/lang/String;"),
+        )?
+        .l()?;
+    if requested.is_null() {
+        return Ok(HashSet::new());
+    }
+
+    let requested = env.cast_local::<JObjectArray<JString>>(requested)?;
+    let len = requested.len(env)?;
+    let mut declared = HashSet::with_capacity(len);
+    for idx in 0..len {
+        let elem = requested.get_element(env, idx)?;
+        if !elem.is_null() {
+            declared.insert(elem.try_to_string(env)?);
+        }
+    }
+    Ok(declared)
 }
 
-//
-// \brief Query file permissions.
-// \details This opens the system dialog that lets the user
-//  grant (or deny) the permission.
-// \param[in] app a pointer to the android app.
-// \note Requires Android API level 23 (Marshmallow, May 2015)
-//
-fn android_request_permissions<'a>(
-    activity: jni::sys::jobject,
-    permission_names: &[&str],
-    jni_env: &mut jni::Env<'a>,
+fn is_runtime_permission(
+    package_manager: &JObject,
+    permission: &JString,
+    env: &mut jni::Env,
+) -> jni::errors::Result<bool> {
+    let perm_info = match env.call_method(
+        package_manager,
+        jni_str!("getPermissionInfo"),
+        jni_sig!("(Ljava/lang/String;I)Landroid/content/pm/PermissionInfo;"),
+        &[permission.into(), 0.into()],
+    ) {
+        Ok(val) => val.l()?,
+        Err(jni::errors::Error::JavaException) => {
+            if let Some(exc) = env.exception_occurred() {
+                env.exception_clear();
+                if env.is_instance_of(
+                    &exc,
+                    jni_str!("android/content/pm/PackageManager$NameNotFoundException"),
+                )? {
+                    return Ok(false);
+                }
+                env.throw(exc)?;
+            }
+            return Err(jni::errors::Error::JavaException);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if perm_info.is_null() {
+        return Ok(false);
+    }
+
+    let protection = env
+        .call_method(&perm_info, jni_str!("getProtection"), jni_sig!("()I"), &[])?
+        .i()?;
+    Ok(protection == PROTECTION_DANGEROUS)
+}
+
+fn request_permissions(
+    activity: &JObject,
+    permissions: &[JString],
+    env: &mut jni::Env,
 ) -> jni::errors::Result<()> {
-    if permission_names.is_empty() {
+    if permissions.is_empty() {
         return Ok(());
     }
 
-    let jstring_class = jni_env.find_class(jni_str!("java/lang/String"))?;
-    let jstring_value = jni_env.new_string("")?;
-
-    let perm_array =
-        jni_env.new_object_array(permission_names.len() as i32, jstring_class, jstring_value)?;
-    for idx in 0..permission_names.len() {
-        let perm_name = &permission_names[idx];
-
-        let maybe_custom_perm_name = if perm_name.contains('.') {
-            Some(jni_env.new_string(perm_name)?)
-        } else {
-            Option::None
-        };
-
-        let jperm_name = if maybe_custom_perm_name.is_none() {
-            android_permission_name(perm_name, jni_env)?
-        } else {
-            maybe_custom_perm_name.unwrap().into()
-        };
-
-        perm_array.set_element(jni_env, idx, jperm_name.l()?)?;
+    let perm_array = JObjectArray::<JString>::new(env, permissions.len(), JString::null())?;
+    for (idx, permission) in permissions.iter().enumerate() {
+        perm_array.set_element(env, idx, permission)?;
     }
 
-    let activity_obj = unsafe { jni::objects::JObject::from_raw(&*jni_env, activity) };
-    jni_env.call_method(
-        &activity_obj,
+    env.call_method(
+        activity,
         jni_str!("requestPermissions"),
         jni_sig!("([Ljava/lang/String;I)V"),
         &[(&perm_array).into(), 0.into()],
@@ -127,28 +138,37 @@ pub fn check_android_permissions(
     activity: jni::sys::jobject,
     env: &mut jni::Env,
 ) -> jni::errors::Result<()> {
-    let mut permission_names = vec![];
-    for perm_name in [
-        "RECORD_AUDIO",
-        "READ_EXTERNAL_STORAGE",
-        "android.permission.EYE_TRACKING",
-        "android.permission.EYE_TRACKING_FINE",
-        "android.permission.FACE_TRACKING",
-        "android.permission.HAND_TRACKING",
-        // "android.permission.SCENE_UNDERSTANDING",
-        "horizonos.permission.EYE_TRACKING",
-        "horizonos.permission.FACE_TRACKING",
-        "com.oculus.permission.EYE_TRACKING",
-        "com.oculus.permission.FACE_TRACKING",
-        "com.magicleap.permission.EYE_TRACKING",
-        "com.picovr.permission.HAND_TRACKING",
-        "com.picovr.permission.EYE_TRACKING",
-        // Re-enable when Pico runtime supports it.
-        //"com.picovr.permission.FACE_TRACKING",
-    ] {
-        if !android_has_permission(activity, perm_name, env)? {
-            permission_names.push(perm_name);
+    let activity = unsafe { JObject::from_raw(&*env, activity) };
+    let package_manager = env
+        .call_method(
+            &activity,
+            jni_str!("getPackageManager"),
+            jni_sig!("()Landroid/content/pm/PackageManager;"),
+            &[],
+        )?
+        .l()?;
+
+    let declared = declared_permissions(&activity, &package_manager, env)?;
+    let mut to_request = Vec::new();
+
+    for &perm_name in REQUESTED_PERMISSIONS {
+        if !declared.contains(perm_name) {
+            continue;
+        }
+
+        let jperm = env.new_string(perm_name)?;
+        let status = env
+            .call_method(
+                &activity,
+                jni_str!("checkSelfPermission"),
+                jni_sig!("(Ljava/lang/String;)I"),
+                &[(&jperm).into()],
+            )?
+            .i()?;
+        if status != PERMISSION_GRANTED && is_runtime_permission(&package_manager, &jperm, env)? {
+            to_request.push(jperm);
         }
     }
-    android_request_permissions(activity, &permission_names, env)
+
+    request_permissions(&activity, &to_request, env)
 }
