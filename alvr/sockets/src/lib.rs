@@ -23,7 +23,15 @@ pub fn client_stream_port(stream_port: u16, peers_on_same_host: bool) -> u16 {
     }
 }
 
-pub const BINCODE_CONFIG: bincode::config::Configuration = bincode::config::standard();
+/// Most memory one packet may make the decoder allocate. It allocates claimed lengths up front, so
+/// a forged one could abort the process. Far above any real packet; the wire format is unaffected.
+pub const MAX_PACKET_DECODE_BYTES: usize = 32 * 1024 * 1024;
+
+pub const BINCODE_CONFIG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Varint,
+    bincode::config::Limit<MAX_PACKET_DECODE_BYTES>,
+> = bincode::config::standard().with_limit::<MAX_PACKET_DECODE_BYTES>();
 
 type Ldc = tokio_util::codec::LengthDelimitedCodec;
 
