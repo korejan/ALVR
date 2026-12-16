@@ -230,7 +230,10 @@ void TimeSyncReceive(const TimeSync *data) {
 void VideoErrorReportReceive() {
     if (g_driver_provider.hmd && g_driver_provider.hmd->m_Listener) {
         g_driver_provider.hmd->m_Listener->OnFecFailure();
-        g_driver_provider.hmd->m_encoder->OnPacketLoss();
+        // No encoder before streaming starts, or if it could not be created.
+        if (auto encoder = g_driver_provider.hmd->m_encoder) {
+            encoder->OnPacketLoss();
+        }
     }
 }
 
