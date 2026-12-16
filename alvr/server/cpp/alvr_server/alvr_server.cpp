@@ -17,6 +17,7 @@
 #include "bindings.h"
 #include "driverlog.h"
 #include "openvr_driver.h"
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -127,6 +128,10 @@ class DriverProvider : public vr::IServerTrackedDeviceProvider {
                         1 - Settings::Instance().m_hapticsAmplitudeCurve);
                 duration =
                     pow(Settings::Instance().m_hapticsMinDuration, 2) * 0.25 / duration + duration;
+
+                // 0/0 with a zero min duration, or a bad duration from the application.
+                if (!std::isfinite(duration) || duration <= 0)
+                    continue;
 
                 if (this->left_controller &&
                     haptics_info.containerHandle == this->left_controller->prop_container) {
