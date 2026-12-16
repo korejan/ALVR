@@ -507,6 +507,8 @@ pub fn init_connections(sys_properties: &ALXRSystemProperties) {
 pub fn shutdown() {
     ON_PAUSE_NOTIFIER.notify_waiters();
     drop(RUNTIME.lock().take());
+    // The connection is gone with the runtime: take the engine out of the video stream.
+    unsafe { alxr_on_server_disconnect() };
 }
 
 pub unsafe extern "C" fn path_string_to_hash(path: *const ::std::os::raw::c_char) -> u64 {
