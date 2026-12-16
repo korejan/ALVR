@@ -17,11 +17,6 @@ ClientConnection::ClientConnection() : m_LastStatisticsUpdate(0) {
     m_Statistics = std::make_shared<Statistics>();
 
     reed_solomon_init();
-
-    videoPacketCounter = 0;
-    m_fecPercentage = INITIAL_FEC_PERCENTAGE;
-    memset(&m_reportedStatistics, 0, sizeof(m_reportedStatistics));
-    m_Statistics->ResetAll();
 }
 
 void ClientConnection::FECSend(uint8_t *buf,
@@ -136,6 +131,17 @@ void ClientConnection::FECSend(uint8_t *buf,
     m_Statistics->CountPackets(sentPackets,
                                sentPackets * sizeof(VideoFrame) + len + requiredParitySize);
 }
+
+void ClientConnection::OnStreamStart() {
+    m_fecPercentage = INITIAL_FEC_PERCENTAGE;
+    m_lastFecFailure = 0;
+    m_RTT = 0;
+    m_TimeDiff = 0;
+    m_reportedStatistics = {};
+    m_Statistics->OnStreamStart();
+}
+
+void ClientConnection::OnStreamStop() { m_Statistics->OnStreamStop(); }
 
 void ClientConnection::SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTimestampNs) {
     // Nothing to send, and FECSend cannot lay out an empty frame.
