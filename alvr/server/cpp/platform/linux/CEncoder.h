@@ -22,6 +22,8 @@ class CEncoder : public CThread {
     template < typename HiddenAreaMeshViewsT >
 		bool SetVisibilityMasks(const HiddenAreaMeshViewsT&) { return false; }
 
+    void OnStreamStart() { m_scheduler.OnStreamStart(); }
+
   private:
     void GetFds(int client, int (*fds)[6]);
     std::shared_ptr<ClientConnection> m_listener;
