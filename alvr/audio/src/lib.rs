@@ -220,6 +220,72 @@ pub fn get_next_frame_batch(
     }
 }
 
+// Change the volume over the length of `samples`. `volume` gets the position, from 0 up to 1.
+#[inline]
+fn fade(samples: &mut [f32], channels_count: usize, volume: impl Fn(f32) -> f32) {
+    let frames_count = samples.len() / channels_count;
+    for (index, frame) in samples.chunks_exact_mut(channels_count).enumerate() {
+        let volume = volume(index as f32 / frames_count as f32);
+        for sample in frame {
+            *sample *= volume;
+        }
+    }
+}
+
+// Queue a packet's samples for playback, or in the recovery buffer after an underflow or a loss.
+#[inline]
+fn push_packet_samples(
+    sample_buffer: &mut VecDeque<f32>,
+    recovery: &mut Vec<f32>,
+    samples: impl Iterator<Item = f32>,
+    had_packet_loss: bool,
+    channels_count: usize,
+    batch_frames_count: usize,
+    average_buffer_frames_count: usize,
+) {
+    let batch_size = batch_frames_count * channels_count;
+    let can_play_batch = sample_buffer.len() >= batch_size;
+
+    // Once recovery has started, every packet goes to the recovery buffer until it is played
+    // (after a loss the faded-out batch can still be waiting in the playback buffer).
+    if can_play_batch && !had_packet_loss && recovery.is_empty() {
+        sample_buffer.extend(samples);
+        return;
+    }
+
+    if had_packet_loss {
+        // debug!("Audio packet loss!");
+        if !can_play_batch {
+            sample_buffer.clear();
+        } else if recovery.is_empty() {
+            // Keep only the batch played next and fade it out, so the sound does not stop on a
+            // step. (While recovering, only the batch the last loss faded out is left.)
+            sample_buffer.truncate(batch_size);
+            fade(sample_buffer.make_contiguous(), channels_count, |t| 1. - t);
+        }
+        recovery.clear();
+    } else if recovery.is_empty() {
+        // Less than a batch is left: recovery starts with it. (While already recovering, what is
+        // left is older than what was recovered so far.)
+        recovery.extend(sample_buffer.drain(..));
+    }
+
+    recovery.extend(samples);
+
+    if recovery.len() > average_buffer_frames_count * channels_count + batch_size {
+        fade(&mut recovery[..batch_size], channels_count, |t| t);
+
+        // A faded-out batch that was not played yet is mixed with the fade-in (a cross-fade)
+        // instead of being followed by it, so that it does not add to the buffered time.
+        let overlap = sample_buffer.len();
+        for (old, new) in sample_buffer.iter_mut().zip(recovery.iter()) {
+            *old += *new;
+        }
+        sample_buffer.extend(recovery.drain(..).skip(overlap));
+        // debug!("Audio recovered");
+    }
+}
+
 // The receive loop is resposible for ensuring smooth transitions in case of disruptions (buffer
 // underflow, overflow, packet loss). In case the computation takes too much time, the audio
 // callback will gracefully handle an interruption, and the callback timing and sound wave
@@ -233,72 +299,34 @@ pub async fn receive_samples_loop(
 ) -> StrResult {
     // Pre-allocate for cross-fade operations (batch_frames_count * channels_count samples)
     let mut recovery_sample_buffer = Vec::with_capacity(batch_frames_count * channels_count);
+    let mut had_packet_loss = false;
+    let frame_size = 2 * channels_count;
     loop {
         let packet = receiver.recv().await?;
+        // Late or duplicate sound cannot be played anymore; its gap was already handled as a loss.
+        if packet.is_late {
+            continue;
+        }
+        // Only whole frames: half a frame would swap the channels of everything after it.
+        let samples_size = packet.buffer.len() / frame_size * frame_size;
+        // A packet without samples cannot start the recovery: its loss goes with the next one.
+        had_packet_loss |= packet.had_packet_loss;
+        if samples_size == 0 {
+            continue;
+        }
         let mut sample_buffer_ref = sample_buffer.lock();
 
-        if packet.had_packet_loss {
-            // debug!("Audio packet loss!");
-
-            if sample_buffer_ref.len() / channels_count < batch_frames_count {
-                sample_buffer_ref.clear();
-            } else {
-                // clear remaining samples
-                sample_buffer_ref.drain(batch_frames_count * channels_count..);
-            }
-
-            recovery_sample_buffer.clear();
-        }
-
-        if sample_buffer_ref.len() / channels_count < batch_frames_count {
-            recovery_sample_buffer.extend(sample_buffer_ref.drain(..));
-        }
-
-        if sample_buffer_ref.is_empty() || packet.had_packet_loss {
-            recovery_sample_buffer.extend(
-                packet
-                    .buffer
-                    .chunks_exact(2)
-                    .map(|c| i16::from_ne_bytes([c[0], c[1]]).to_f32()),
-            );
-
-            if recovery_sample_buffer.len() / channels_count
-                > average_buffer_frames_count + batch_frames_count
-            {
-                // Fade-in
-                for f in 0..batch_frames_count {
-                    let volume = f as f32 / batch_frames_count as f32;
-                    for c in 0..channels_count {
-                        recovery_sample_buffer[f * channels_count + c] *= volume;
-                    }
-                }
-
-                if packet.had_packet_loss
-                    && sample_buffer_ref.len() / channels_count == batch_frames_count
-                {
-                    // Add a fade-out to make a cross-fade.
-                    for f in 0..batch_frames_count {
-                        let volume = 1. - f as f32 / batch_frames_count as f32;
-                        for c in 0..channels_count {
-                            recovery_sample_buffer[f * channels_count + c] +=
-                                sample_buffer_ref[f * channels_count + c] * volume;
-                        }
-                    }
-
-                    sample_buffer_ref.clear();
-                }
-
-                sample_buffer_ref.extend(recovery_sample_buffer.drain(..));
-                // debug!("Audio recovered");
-            }
-        } else {
-            sample_buffer_ref.extend(
-                packet
-                    .buffer
-                    .chunks_exact(2)
-                    .map(|c| i16::from_ne_bytes([c[0], c[1]]).to_f32()),
-            );
-        }
+        push_packet_samples(
+            &mut sample_buffer_ref,
+            &mut recovery_sample_buffer,
+            packet.buffer[..samples_size]
+                .chunks_exact(2)
+                .map(|c| i16::from_ne_bytes([c[0], c[1]]).to_f32()),
+            std::mem::take(&mut had_packet_loss),
+            channels_count,
+            batch_frames_count,
+            average_buffer_frames_count,
+        );
 
         // todo: use smarter policy with EventTiming
         let buffer_frames_size = sample_buffer_ref.len() / channels_count;
@@ -327,6 +355,217 @@ pub async fn receive_samples_loop(
                         + recovery_sample_buffer[index] * (1. - volume);
                 }
             }
+            // Samples left here would look like a recovery in progress.
+            recovery_sample_buffer.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+
+    const CHANNELS: usize = 2;
+    const BATCH: usize = 480; // 10 ms at 48 kHz
+    const AVERAGE: usize = 2400; // 50 ms
+    const PACKETS: usize = 100;
+
+    // A slow ramp, so any jump between played frames (a click) stands out.
+    fn ramp(frame: usize) -> f32 {
+        0.2 + 0.6 * frame as f32 / (PACKETS * BATCH) as f32
+    }
+
+    fn packet(index: usize) -> Vec<f32> {
+        (0..BATCH)
+            .flat_map(|f| std::iter::repeat_n(ramp(index * BATCH + f), CHANNELS))
+            .collect()
+    }
+
+    // Play a stream in which the packets listed in `lost` never arrive. The audio callback takes
+    // one batch per packet interval. Returns the left channel of what was played.
+    fn play(lost: &[usize]) -> Vec<f32> {
+        let mut sample_buffer = VecDeque::new();
+        let mut recovery = Vec::new();
+        let mut output = Vec::new();
+        let mut played = Vec::new();
+        let mut had_packet_loss = false;
+
+        for index in 0..PACKETS {
+            if lost.contains(&index) {
+                had_packet_loss = true;
+            } else {
+                push_packet_samples(
+                    &mut sample_buffer,
+                    &mut recovery,
+                    packet(index).into_iter(),
+                    had_packet_loss,
+                    CHANNELS,
+                    BATCH,
+                    AVERAGE,
+                );
+                had_packet_loss = false;
+            }
+
+            get_next_frame_batch(&mut sample_buffer, CHANNELS, BATCH, &mut output);
+            played.extend(output.iter().step_by(CHANNELS));
+        }
+
+        played
+    }
+
+    // The fade-out and fade-in after a loss overlap; in sequence a small buffer would overflow.
+    #[test]
+    fn recovery_does_not_add_the_faded_batch_to_the_buffer() {
+        let average = BATCH; // 10 ms
+        let mut sample_buffer = VecDeque::new();
+        let mut recovery = Vec::new();
+        let mut push = |buffer: &mut VecDeque<f32>, index, lost| {
+            push_packet_samples(
+                buffer,
+                &mut recovery,
+                packet(index).into_iter(),
+                lost,
+                CHANNELS,
+                BATCH,
+                average,
+            )
+        };
+        for index in 0..3 {
+            push(&mut sample_buffer, index, false);
+        }
+        assert_eq!(sample_buffer.len(), 3 * BATCH * CHANNELS);
+        // A loss, then packets arriving faster than they are played.
+        for index in 4..7 {
+            push(&mut sample_buffer, index, index == 4);
+        }
+        let frames = sample_buffer.len() / CHANNELS;
+        // Exactly the overflow limit; one after the other it would be a batch more.
+        assert_eq!(frames, 2 * average + BATCH);
+        // The cross-fade keeps the level: no sample is louder than the sound itself.
+        assert!(sample_buffer.iter().all(|s| (0. ..=0.8).contains(s)));
+    }
+
+    fn largest_step(played: &[f32]) -> f32 {
+        played
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0., f32::max)
+    }
+
+    // Skip the start of playback (the first fade-in comes out of the initial silence).
+    fn after_startup(played: &[f32]) -> &[f32] {
+        &played[10 * BATCH..]
+    }
+
+    #[test]
+    fn steady_stream_plays_without_steps() {
+        let played = play(&[]);
+        assert!(largest_step(after_startup(&played)) < 0.005);
+        assert!(after_startup(&played).iter().all(|&sample| sample > 0.19));
+    }
+
+    #[test]
+    fn a_lost_packet_does_not_click() {
+        let played = play(&[40]);
+        let step = largest_step(after_startup(&played));
+        assert!(step < 0.005, "largest step between two frames: {step}");
+    }
+
+    #[test]
+    fn samples_are_never_played_out_of_order() {
+        // After the loss, let the buffer run dry (a second gap) and see what comes out.
+        let played = play(&[40, 43, 44, 45, 46, 47, 48]);
+        let played = after_startup(&played);
+
+        // Wherever playback is at full volume (not inside a fade), the ramp only goes up.
+        let mut highest: f32 = 0.;
+        for window in played.chunks(BATCH) {
+            let level = window[BATCH - 1];
+            if level > 0.19 {
+                assert!(
+                    level >= highest,
+                    "played {level} after {highest}: stale samples came back"
+                );
+                highest = level;
+            }
+        }
+    }
+
+    // Two losses before the callback runs again: the batch it plays next is faded out only once.
+    #[test]
+    fn a_second_loss_does_not_fade_twice() {
+        let after_losses = |losses: &[usize]| {
+            let mut sample_buffer = VecDeque::new();
+            let mut recovery = Vec::new();
+            for index in 0..10 {
+                push_packet_samples(
+                    &mut sample_buffer,
+                    &mut recovery,
+                    packet(index).into_iter(),
+                    losses.contains(&index),
+                    CHANNELS,
+                    BATCH,
+                    AVERAGE,
+                );
+            }
+            sample_buffer
+        };
+        assert_eq!(after_losses(&[8]).len(), BATCH * CHANNELS);
+        assert_eq!(after_losses(&[8, 9]), after_losses(&[8]));
+    }
+
+    // The PipeWire callback can take less than a batch. What it leaves of the faded-out batch is
+    // older than the packets collected since the loss: it must not be put behind them.
+    #[test]
+    fn what_a_short_callback_leaves_is_not_played_later() {
+        let mut sample_buffer = VecDeque::new();
+        let mut recovery = Vec::new();
+        for index in 0..11 {
+            if index == 9 {
+                let mut output = Vec::new();
+                get_next_frame_batch(&mut sample_buffer, CHANNELS, BATCH / 2, &mut output);
+            }
+            push_packet_samples(
+                &mut sample_buffer,
+                &mut recovery,
+                packet(index).into_iter(),
+                index == 8,
+                CHANNELS,
+                BATCH,
+                AVERAGE,
+            );
+        }
+        let since_the_loss: Vec<f32> = (8..11).flat_map(packet).collect();
+        assert_eq!(recovery, since_the_loss);
+    }
+
+    #[test]
+    fn a_packet_after_a_loss_is_not_left_behind() {
+        let mut sample_buffer: VecDeque<f32> = VecDeque::new();
+        let mut recovery = Vec::new();
+        let mut push = |sample_buffer: &mut VecDeque<f32>, index: usize, lost: bool| {
+            push_packet_samples(
+                sample_buffer,
+                &mut recovery,
+                packet(index).into_iter(),
+                lost,
+                CHANNELS,
+                BATCH,
+                AVERAGE,
+            )
+        };
+        for index in 0..10 {
+            push(&mut sample_buffer, index, false);
+        }
+
+        // packet 10 is lost; 11 and 12 arrive before the callback runs again
+        push(&mut sample_buffer, 11, true);
+        push(&mut sample_buffer, 12, false);
+        let newest_playable = sample_buffer.back().copied().unwrap_or(0.);
+        drop(push);
+        assert!(
+            recovery.is_empty() || newest_playable < recovery[0],
+            "packet 12 was queued for playback while packet 11 waits in the recovery buffer"
+        );
     }
 }
