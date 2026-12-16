@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <stdint.h>
 #include <time.h>
 
@@ -40,6 +41,9 @@ public:
 		m_encodeLatencyMaxPrev = 0;
 
 		m_sendLatency = 0;
+		m_frameLost = false;
+		m_loweredByLosses = 0;
+		m_raiseAt = 0;
 	}
 
 	// Encoder thread, once per frame.
@@ -74,13 +78,19 @@ public:
 	}
 
 	void NetworkSend(uint64_t latencyUs) {
-		if (latencyUs > 5e5 || latencyUs == 0) // remove invalid latency, limit to 0.5s
+		if (latencyUs == 0) // not a measurement: the client reports 0 when it has none
+			return;
+		if (latencyUs > 5e5) // limit to 0.5s
 			latencyUs = 5e5;
 		if (m_sendLatency == 0) {
 			m_sendLatency = latencyUs;
 		} else {
 			m_sendLatency = latencyUs * 0.1 + m_sendLatency * 0.9;
 		}
+	}
+
+	void OnFrameLost() {
+		m_frameLost = true;
 	}
 
 	uint64_t GetPacketsSentTotal() {
@@ -90,7 +100,7 @@ public:
 		return IsSecondStale() ? 0 : m_packetsSentInSecondPrev;
 	}
 	uint64_t GetBitrate() {
-		return m_bitrate;
+		return m_bitrateUpdated;
 	}
 	uint64_t GetBitsSentTotal() {
 		return m_bitsSentTotal;
@@ -114,21 +124,43 @@ public:
 	bool CheckBitrateUpdated() {
 		if (m_enableAdaptiveBitrate) {
 			uint64_t latencyUs = m_sendLatency; // using video stream transport latency
+			const bool highLatency = latencyUs > m_adaptiveBitrateTarget + m_adaptiveBitrateThreshold;
+			const uint64_t now = GetSteadyTimeStampUS();
+			const bool frameLost = m_frameLost.exchange(false);
+			if (frameLost)
+				m_raiseAt = now + US_IN_S;
+
 			if (latencyUs != 0) { // check valid latency
-				if (latencyUs > m_adaptiveBitrateTarget + m_adaptiveBitrateThreshold) {
-					if (m_bitrate <= 5 + m_adaptiveBitrateDownRate)
-						m_bitrate = 5; // minimum bitrate 5mbps
+				if (highLatency) {
+					if (m_bitrate <= MIN_BITRATE + m_adaptiveBitrateDownRate)
+						m_bitrate = MIN_BITRATE;
 					else
 						m_bitrate -= m_adaptiveBitrateDownRate;
-				} else if (latencyUs < m_adaptiveBitrateTarget - m_adaptiveBitrateThreshold) {
-					if (m_bitrate >= m_adaptiveBitrateMaximum - m_adaptiveBitrateUpRate)
+				} else if (m_loweredByLosses == 0 && now >= m_raiseAt
+						&& latencyUs + m_adaptiveBitrateThreshold < m_adaptiveBitrateTarget) { // avoids unsigned wrap
+					if (m_bitrate >= m_adaptiveBitrateMaximum || m_adaptiveBitrateUpRate >= m_adaptiveBitrateMaximum - m_bitrate)
 						m_bitrate = m_adaptiveBitrateMaximum; // maximum bitrate
 					else if (m_bitrateSent > m_bitrate * m_adaptiveBitrateLightLoadThreshold * (m_framesPrevious == 0 ? m_refreshRate : m_framesPrevious) / m_refreshRate)
 						m_bitrate += m_adaptiveBitrateUpRate; // increase bitrate if sent mbps is higher than set bitrate threshold (set bitrate * load threshold * valid framerate)
 				}
 			}
-			if (m_bitrateUpdated != m_bitrate) { // bitrate changed
-				m_bitrateUpdated = m_bitrate;
+
+			// Losses since the last call count as one: old reports can arrive together. It goes back
+			// up only ten times a second, as NVENC on Linux makes a keyframe at each change.
+			const uint64_t bitrate = m_bitrate;
+			uint64_t lowered = m_loweredByLosses;
+			if (frameLost && !highLatency) {
+				lowered += m_adaptiveBitrateDownRate;
+			} else if (!highLatency && lowered != 0 && now >= m_raiseAt) {
+				m_raiseAt = now + US_IN_S / 10;
+				lowered -= std::min(lowered, m_adaptiveBitrateDownRate);
+			}
+
+			lowered = std::min(lowered, bitrate > MIN_BITRATE ? bitrate - MIN_BITRATE : 0);
+			m_loweredByLosses = lowered;
+			const uint64_t inUse = bitrate - lowered;
+			if (m_bitrateUpdated != inUse) { // bitrate changed
+				m_bitrateUpdated = inUse;
 				return true;
 			}
 		}
@@ -232,9 +264,14 @@ private:
 
 	uint64_t m_sendLatency = 0;
 
+	std::atomic<bool> m_frameLost{ false }; // since the last CheckBitrateUpdated
+	std::atomic<uint64_t> m_raiseAt = 0; // steady clock, us
+
 	// mbit/s
-	uint64_t m_bitrate = Settings::Instance().mEncodeBitrateMBs;
-	uint64_t m_bitrateUpdated = Settings::Instance().mEncodeBitrateMBs;
+	static constexpr uint64_t MIN_BITRATE = 5;
+	uint64_t m_bitrate = Settings::Instance().mEncodeBitrateMBs; // without losses
+	std::atomic<uint64_t> m_loweredByLosses = 0;
+	uint64_t m_bitrateUpdated = Settings::Instance().mEncodeBitrateMBs; // in use
 
 	int64_t m_refreshRate = Settings::Instance().m_refreshRate;
 

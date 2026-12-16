@@ -296,6 +296,7 @@ float ClientConnection::GetPoseTimeOffset() {
 
 void ClientConnection::OnFecFailure() {
     Debug("Listener::OnFecFailure()\n");
+    m_Statistics->OnFrameLost();
     const std::uint64_t timestamp = GetSteadyTimeStampUS();
     if (timestamp - m_lastFecFailure < CONTINUOUS_FEC_FAILURE) {
         if (m_fecPercentage.load() < MAX_FEC_PERCENTAGE) {
