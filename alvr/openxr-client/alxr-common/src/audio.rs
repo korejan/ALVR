@@ -246,13 +246,21 @@ mod non_android {
     pub async fn play_audio_loop(
         sample_rate: u32,
         config: AudioConfig,
-        receiver: StreamReceiver<()>,
+        mut receiver: StreamReceiver<()>,
     ) -> StrResult {
-        let device = AudioDevice::new(
+        let device = match AudioDevice::new(
             get_audio_backend(),
             AudioDeviceId::Default,
             AudioDeviceType::Output,
-        )?;
+        ) {
+            Ok(device) => device,
+            Err(e) => {
+                warn!("Game audio disabled: {e}");
+                loop {
+                    receiver.recv().await?;
+                }
+            }
+        };
         alvr_audio::play_audio_loop(device, 2, sample_rate, config, receiver).await
     }
 }

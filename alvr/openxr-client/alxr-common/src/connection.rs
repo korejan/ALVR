@@ -596,7 +596,12 @@ async fn connection_pipeline(
     let microphone_loop: BoxFuture<_> = if let Switch::Enabled(_config) = settings.audio.microphone
     {
         let microphone_sender = stream_socket.request_stream(AUDIO).await?;
-        Box::pin(audio::record_audio_loop(microphone_sender))
+        // The stream goes on without the microphone if it cannot be opened or stops.
+        Box::pin(async move {
+            let res = audio::record_audio_loop(microphone_sender).await;
+            warn!("Microphone stopped: {res:?}");
+            future::pending().await
+        })
     } else {
         Box::pin(future::pending())
     };
