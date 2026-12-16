@@ -21,7 +21,7 @@ use semver::Version;
 use std::ffi::CStr;
 use std::{
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use structopt::StructOpt;
 use tokio::{runtime::Runtime, sync::Notify, sync::mpsc};
@@ -418,6 +418,7 @@ impl Options {
 lazy_static! {
     pub static ref RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
     static ref IDR_REQUEST_NOTIFIER: Notify = Notify::new();
+    static ref IDR_REQUEST_MIN_INTERVAL_MS: AtomicU32 = AtomicU32::new(u32::MAX);
     static ref IDR_PARSED: AtomicBool = AtomicBool::new(false);
     static ref INPUT_SENDER: Mutex<Option<mpsc::UnboundedSender<Input>>> = Mutex::new(None);
     static ref VIEWS_CONFIG_SENDER: Mutex<Option<mpsc::UnboundedSender<ViewsConfig>>> =
@@ -771,7 +772,10 @@ pub extern "C" fn set_waiting_next_idr(waiting: bool) {
     IDR_PARSED.store(!waiting, Ordering::Relaxed);
 }
 
-pub extern "C" fn request_idr() {
-    // notify_one keeps the request if the IDR send loop is not waiting yet (the first keyframe).
-    IDR_REQUEST_NOTIFIER.notify_one();
+/// Asks for a keyframe once `min_interval_ms` has passed since the last request sent; 0: at once.
+pub extern "C" fn request_idr(min_interval_ms: u32) {
+    // Wakes the IDR send loop only when this shortens its wait.
+    if IDR_REQUEST_MIN_INTERVAL_MS.fetch_min(min_interval_ms, Ordering::Relaxed) > min_interval_ms {
+        IDR_REQUEST_NOTIFIER.notify_one();
+    }
 }

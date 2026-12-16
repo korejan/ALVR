@@ -44,3 +44,6 @@ glam = { version = "0.34", features = ["serde"] }
 libc = "0.2"
 oboe = "0.6" # Note: cannot use feature "java-interface" to query audio info
 android_system_properties = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
