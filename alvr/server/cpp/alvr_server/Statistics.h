@@ -13,26 +13,28 @@
 
 class Statistics {
 public:
-	void ResetAll() {
+	// Called at each connection start, before its packets. Leaves the encoder thread's per-second
+	// counters alone: that thread keeps running across connections and rolls them over itself.
+	void OnStreamStart() {
+		Reset();
 		m_packetsSentTotal = 0;
-		m_packetsSentInSecond = 0;
-		m_packetsSentInSecondPrev = 0;
 		m_bitsSentTotal = 0;
-		m_bitsSentInSecond = 0;
-		m_bitsSentInSecondPrev = 0;
-
-		m_framesInSecond = 0;
-		m_framesPrevious = 0;
-
 		m_totalLatency = 0;
-
-		m_encodeLatencyAveragePrev = 0;
-
 		m_sendLatency = 0;
+		if (m_enableAdaptiveBitrate) {
+			m_bitrate = Settings::Instance().mEncodeBitrateMBs;
+		}
+		m_streaming = true;
+	}
+	void OnStreamStop() {
+		m_streaming = false;
 	}
 
 	// Encoder thread, once per frame.
 	void CountPackets(uint64_t packets, uint64_t bytes) {
+		if (!m_streaming) {
+			return;
+		}
 		CheckAndResetSecond();
 
 		m_packetsSentTotal += packets;
@@ -99,7 +101,7 @@ public:
 	}
 
 	bool CheckBitrateUpdated() {
-		if (m_enableAdaptiveBitrate) {
+		if (m_enableAdaptiveBitrate && m_streaming) {
 			uint64_t latencyUs = m_sendLatency; // using video stream transport latency
 			if (latencyUs != 0) { // check valid latency
 				const uint32_t framesPrevious = m_framesPrevious;
@@ -189,6 +191,8 @@ private:
 
 	// Encoder thread counts packets/frames and adapts the bitrate; network tasks feed latencies
 	// and read stats; pose updates read total latency. Members shared across threads are atomic.
+	std::atomic<bool> m_streaming{ false };
+
 	std::atomic<uint64_t> m_packetsSentTotal = 0;
 	uint64_t m_packetsSentInSecond = 0;
 	std::atomic<uint64_t> m_packetsSentInSecondPrev = 0;
