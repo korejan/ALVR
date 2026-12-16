@@ -2,6 +2,7 @@ use crate::{
     ALXRTrackingSpace_StageRefSpace, APP_CONFIG, BATTERY_SENDER, INPUT_SENDER, TIME_SYNC_SENDER,
     TimeSync, USER_PRESENCE_SENDER, VIDEO_ERROR_REPORT_SENDER, VIEWS_CONFIG_SENDER, VideoFrame,
     connection_utils::{self, ConnectionError},
+    video_backlog::VideoBacklog,
 };
 use alvr_common::{ALVR_NAME, ALVR_VERSION, prelude::*};
 use alvr_session::SessionDesc;
@@ -489,10 +490,24 @@ async fn connection_pipeline(
         let mut receiver = stream_socket
             .subscribe_to_stream::<VideoFrameHeaderPacket>(VIDEO)
             .await?;
+        let fec_enabled = settings.connection.enable_fec;
         async move {
             let mut idr_request_deadline = None;
+            let mut backlog = VideoBacklog::new(fec_enabled);
             loop {
                 let packet = receiver.recv().await?;
+
+                if backlog.fell_behind(&packet.header, receiver.backlog(), std::time::Instant::now)
+                {
+                    let discarded = receiver.discard_backlog();
+                    warn!("Video decoding fell behind: dropped {discarded} packets");
+                    continue;
+                }
+
+                // Requested here, not when dropping: the keyframe then surely follows this packet.
+                if packet.dropped_unread {
+                    crate::IDR_REQUEST_NOTIFIER.notify_one();
+                }
 
                 // Send again IDR packet every 2s in case it is missed
                 // (due to dropped burst of packets at the start of the stream or otherwise).
