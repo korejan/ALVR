@@ -500,7 +500,7 @@ async fn connection_pipeline(
                     if let Some(deadline) = idr_request_deadline {
                         if deadline < Instant::now() {
                             println!("IDR_PARSED sending IDR request");
-                            crate::IDR_REQUEST_NOTIFIER.notify_waiters();
+                            crate::IDR_REQUEST_NOTIFIER.notify_one();
                             idr_request_deadline = None;
                         }
                     } else {
