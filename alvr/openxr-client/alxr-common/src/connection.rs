@@ -87,6 +87,26 @@ fn set_loading_message(
 }
 */
 
+// Waits until a keyframe request made with `request_idr` is due: its interval after `last_sent`.
+async fn next_idr_request(last_sent: Option<Instant>) {
+    let min_interval_ms = &crate::IDR_REQUEST_MIN_INTERVAL_MS;
+    loop {
+        let wait_ms = min_interval_ms.load(Ordering::Relaxed);
+        let wait = Duration::from_millis(wait_ms.into());
+        match (wait_ms, last_sent) {
+            (u32::MAX, _) => crate::IDR_REQUEST_NOTIFIER.notified().await,
+            (_, Some(last)) if last.elapsed() < wait => tokio::select! {
+                _ = time::sleep_until(last + wait) => {}
+                // A request with a shorter interval cuts the wait short.
+                _ = crate::IDR_REQUEST_NOTIFIER.notified() => {}
+            },
+            _ => break,
+        }
+    }
+    // A request made just now is covered by the one about to be sent.
+    min_interval_ms.store(u32::MAX, Ordering::Relaxed);
+}
+
 async fn connection_pipeline(
     headset_info: &HeadsetInfoPacket,
     device_name: String,
@@ -501,7 +521,7 @@ async fn connection_pipeline(
                     if let Some(deadline) = idr_request_deadline {
                         if deadline < Instant::now() {
                             println!("IDR_PARSED sending IDR request");
-                            crate::IDR_REQUEST_NOTIFIER.notify_one();
+                            crate::request_idr(0);
                             idr_request_deadline = None;
                         }
                     } else {
@@ -638,14 +658,16 @@ async fn connection_pipeline(
     let idr_request_send_loop = async move {
         let request_idr_msg =
             ControlBuffer::<ClientControlPacket>::encoded(&ClientControlPacket::RequestIdr)?;
+        let mut last_sent = None;
         loop {
-            crate::IDR_REQUEST_NOTIFIER.notified().await;
+            next_idr_request(last_sent).await;
             println!("Sending IDR Request!");
             control_sender
                 .lock()
                 .await
                 .send_buffer(&request_idr_msg)
                 .await?;
+            last_sent = Some(Instant::now());
         }
     };
 
@@ -798,5 +820,114 @@ pub async fn connection_lifecycle_loop(
             },
             time::sleep(RETRY_CONNECT_MIN_INTERVAL),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{request_idr, set_waiting_next_idr};
+
+    // How many ms from now the request is sent, None if not within 5 s.
+    async fn sent_after(last_sent: Option<Instant>) -> Option<u64> {
+        let from = Instant::now();
+        time::timeout(Duration::from_secs(5), next_idr_request(last_sent))
+            .await
+            .ok()
+            .map(|_| from.elapsed().as_millis() as u64)
+    }
+
+    async fn request_later(after_ms: u64, interval_ms: u32) {
+        time::sleep(Duration::from_millis(after_ms)).await;
+        request_idr(interval_ms);
+    }
+
+    async fn keyframe_later(after_ms: u64) {
+        time::sleep(Duration::from_millis(after_ms)).await;
+        set_waiting_next_idr(false);
+    }
+
+    // One test: the requests are process-wide.
+    #[tokio::test(start_paused = true)]
+    async fn idr_requests_wait_out_their_interval() {
+        // The first of a connection goes at once, whatever its interval.
+        request_idr(1000);
+        assert_eq!(sent_after(None).await, Some(0));
+
+        // Nothing asked for: nothing is sent.
+        assert_eq!(sent_after(Some(Instant::now())).await, None);
+
+        // After a request was sent, the next one waits out its interval.
+        let last = Instant::now();
+        request_idr(1000);
+        assert_eq!(sent_after(Some(last)).await, Some(1000));
+
+        // One asked for at once cuts the wait short.
+        let last = Instant::now();
+        request_idr(1000);
+        let (sent, _) = tokio::join!(sent_after(Some(last)), request_later(400, 0));
+        assert_eq!(sent, Some(400));
+
+        // The shorter of two intervals counts, from the last request sent.
+        let last = Instant::now();
+        request_idr(1000);
+        let (sent, _) = tokio::join!(sent_after(Some(last)), request_later(200, 500));
+        assert_eq!(sent, Some(500));
+        let last = Instant::now();
+        request_idr(1000);
+        let (sent, _) = tokio::join!(sent_after(Some(last)), request_later(700, 500));
+        assert_eq!(sent, Some(700));
+
+        // A longer interval does not delay a request that is waiting.
+        let last = Instant::now();
+        request_idr(500);
+        let (sent, _) = tokio::join!(sent_after(Some(last)), request_later(200, 1000));
+        assert_eq!(sent, Some(500));
+
+        // Both went out as one.
+        let last = Instant::now();
+        assert_eq!(sent_after(Some(last)).await, None);
+
+        // The interval has long passed: at once.
+        request_idr(1000);
+        assert_eq!(sent_after(Some(last)).await, Some(0));
+
+        // A keyframe taken during the wait makes another one unnecessary.
+        let last = Instant::now();
+        request_idr(1000);
+        let (sent, _) = tokio::join!(sent_after(Some(last)), keyframe_later(50));
+        assert_eq!(sent, None);
+        // But not one asked for at once, after dropping packets.
+        request_idr(0);
+        set_waiting_next_idr(false);
+        assert_eq!(sent_after(Some(Instant::now())).await, Some(0));
+        // It is older than the frame that asked: then its decoder asks again.
+        let last = Instant::now();
+        request_idr(1000);
+        let older_keyframe = async {
+            keyframe_later(50).await;
+            request_idr(1000);
+        };
+        let (sent, _) = tokio::join!(sent_after(Some(last)), older_keyframe);
+        assert_eq!(sent, Some(1000));
+
+        // Asked for every 10 ms for 2.5 s, as by a decoder refusing each frame: one a second.
+        let mut last = Instant::now();
+        let frames = async {
+            for _ in 0..250 {
+                time::sleep(Duration::from_millis(10)).await;
+                request_idr(1000);
+            }
+        };
+        let sends = async {
+            let mut sent = Vec::new();
+            while let Some(ms) = sent_after(Some(last)).await {
+                last = Instant::now();
+                sent.push(ms);
+            }
+            sent
+        };
+        let (sent, _) = tokio::join!(sends, frames);
+        assert_eq!(sent, [1000, 1000, 1000]);
     }
 }
