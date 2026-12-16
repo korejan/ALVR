@@ -43,6 +43,8 @@ const CONTROL_CONNECT_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const NETWORK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const CLEANUP_PAUSE: Duration = Duration::from_millis(500);
+// A discovered client is already listening; unreachable this long means it left or moved.
+const DISCOVERED_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn align32(value: f32) -> u32 {
     ((value / 32.).ceil() * 32.) as u32
@@ -99,27 +101,35 @@ struct ConnectionInfo {
 async fn client_handshake(
     trusted_discovered_client_id: Option<ClientId>,
 ) -> StrResult<ConnectionInfo> {
-    let client_ips = if let Some(id) = trusted_discovered_client_id {
-        vec![id.ip]
+    let (client_ips, connect_timeout) = if let Some(id) = trusted_discovered_client_id {
+        (vec![id.ip], DISCOVERED_CLIENT_CONNECT_TIMEOUT)
     } else {
-        SESSION_MANAGER.lock().get().client_connections.iter().fold(
-            Vec::new(),
-            |mut clients_info, (_, client)| {
-                clients_info.extend(client.manual_ips.clone());
-                clients_info
-            },
-        )
+        let manual_ips = SESSION_MANAGER
+            .lock()
+            .get()
+            .client_connections
+            .values()
+            .flat_map(|client| client.manual_ips.iter().copied())
+            .collect();
+        // Manually added clients are searched for as long as they stay in the list.
+        (manual_ips, Duration::MAX)
     };
 
-    let (mut proto_socket, client_ip) = loop {
-        if let Ok(pair) =
-            ProtoControlSocket::connect_to(PeerType::AnyClient(client_ips.clone())).await
-        {
-            break pair;
-        }
+    let search_for_client = async {
+        loop {
+            if let Ok(pair) =
+                ProtoControlSocket::connect_to(PeerType::AnyClient(client_ips.clone())).await
+            {
+                break pair;
+            }
 
-        debug!("Timeout while searching for client. Retrying");
-        time::sleep(CONTROL_CONNECT_RETRY_PAUSE).await;
+            debug!("Timeout while searching for client. Retrying");
+            time::sleep(CONTROL_CONNECT_RETRY_PAUSE).await;
+        }
+    };
+    let Ok((mut proto_socket, client_ip)) = time::timeout(connect_timeout, search_for_client).await
+    else {
+        return fmt_e!("The discovered client cannot be reached anymore");
     };
 
     let (headset_info, server_ip) = proto_socket
