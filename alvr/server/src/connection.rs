@@ -832,6 +832,9 @@ async fn connection_pipeline() -> StrResult {
                 recycle_receiver,
             });
 
+            // Video reaches the client only from here on, so request its first keyframe now.
+            unsafe { crate::RequestIDR() };
+
             while let Some(mut buffer) = data_receiver.recv().await {
                 socket_sender.send_buffer_ref(&mut buffer).await.ok();
                 recycle_sender.send(buffer).await.ok(); // Recycle buffer back to pool
