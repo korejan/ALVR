@@ -1,4 +1,5 @@
 #include "ClientConnection.h"
+#include <algorithm>
 #include <mutex>
 #include <string.h>
 
@@ -177,7 +178,8 @@ void ClientConnection::ProcessTimeSync(const TimeSync &data) {
         // timings might be a little incorrect since it is a mix from a previous sent frame and
         // latest frame
 
-        vr::Compositor_FrameTiming timing[2];
+        // Zero-initialized: GetFrameTimings can return 0 frames and leave this unwritten.
+        vr::Compositor_FrameTiming timing[2] = {};
         timing[0].m_nSize = sizeof(vr::Compositor_FrameTiming);
         vr::VRServerDriverHost()->GetFrameTimings(&timing[0], 2);
 
@@ -185,28 +187,28 @@ void ClientConnection::ProcessTimeSync(const TimeSync &data) {
         TimeSync sendBuf = *timeSync;
         sendBuf.mode = 1;
         sendBuf.serverTime = Current;
+
+        const float renderTime = timing[0].m_flPreSubmitGpuMs + timing[0].m_flPostSubmitGpuMs +
+                                 timing[0].m_flTotalRenderGpuMs +
+                                 timing[0].m_flCompositorRenderGpuMs +
+                                 timing[0].m_flCompositorRenderCpuMs;
+        const float idleTime = timing[0].m_flCompositorIdleCpuMs;
+        const float waitTime = timing[0].m_flClientFrameIntervalMs +
+                               timing[0].m_flPresentCallCpuMs +
+                               timing[0].m_flWaitForPresentCpuMs + timing[0].m_flSubmitFrameMs;
+        const double totalLatencyUs =
+            (double)m_reportedStatistics.averageSendLatency +
+            (renderTime + idleTime + waitTime) * 1000 + m_Statistics->GetEncodeLatencyAverage() +
+            m_reportedStatistics.averageTransportLatency +
+            m_reportedStatistics.averageDecodeLatency + m_reportedStatistics.idleTime;
+        // Client figures are untrusted: cap at the 0.5 s NetworkTotal allows before converting,
+        // so the cast cannot overflow. A NaN or negative sum becomes 0.
         sendBuf.serverTotalLatency =
-            (int)(m_reportedStatistics.averageSendLatency +
-                  (timing[0].m_flPreSubmitGpuMs + timing[0].m_flPostSubmitGpuMs +
-                   timing[0].m_flTotalRenderGpuMs + timing[0].m_flCompositorRenderGpuMs +
-                   timing[0].m_flCompositorRenderCpuMs + timing[0].m_flCompositorIdleCpuMs +
-                   timing[0].m_flClientFrameIntervalMs + timing[0].m_flPresentCallCpuMs +
-                   timing[0].m_flWaitForPresentCpuMs + timing[0].m_flSubmitFrameMs) *
-                      1000 +
-                  m_Statistics->GetEncodeLatencyAverage() +
-                  m_reportedStatistics.averageTransportLatency +
-                  m_reportedStatistics.averageDecodeLatency + m_reportedStatistics.idleTime);
+            totalLatencyUs > 0 ? (uint32_t)std::min(totalLatencyUs, 5e5) : 0;
         TimeSyncSend(&sendBuf);
 
         m_Statistics->NetworkTotal(sendBuf.serverTotalLatency);
         m_Statistics->NetworkSend(m_reportedStatistics.averageTransportLatency);
-
-        float renderTime = timing[0].m_flPreSubmitGpuMs + timing[0].m_flPostSubmitGpuMs +
-                           timing[0].m_flTotalRenderGpuMs + timing[0].m_flCompositorRenderGpuMs +
-                           timing[0].m_flCompositorRenderCpuMs;
-        float idleTime = timing[0].m_flCompositorIdleCpuMs;
-        float waitTime = timing[0].m_flClientFrameIntervalMs + timing[0].m_flPresentCallCpuMs +
-                         timing[0].m_flWaitForPresentCpuMs + timing[0].m_flSubmitFrameMs;
 
         if (timeSync->fecFailure) {
             OnFecFailure();
