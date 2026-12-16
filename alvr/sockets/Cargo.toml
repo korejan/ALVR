@@ -24,5 +24,8 @@ bytemuck = { version = "1", features = ["derive"] }
 # Miscellaneous
 rand = "0.10"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "macros", "time"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 rcgen = "0.14"
