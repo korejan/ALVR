@@ -378,10 +378,15 @@ pub unsafe extern "C" fn HmdDriverFactory(
         }
 
         extern "C" fn haptics_send(path: u64, duration_s: f32, frequency: f32, amplitude: f32) {
+            // from_secs_f32 would panic on a negative or non-finite value, aborting the process.
+            let Ok(duration) = Duration::try_from_secs_f32(duration_s) else {
+                return;
+            };
+
             if let Some(sender) = &*HAPTICS_SENDER.lock() {
                 let haptics = Haptics {
                     path,
-                    duration: Duration::from_secs_f32(duration_s),
+                    duration,
                     frequency,
                     amplitude,
                 };
