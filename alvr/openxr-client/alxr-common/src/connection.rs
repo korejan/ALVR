@@ -6,10 +6,10 @@ use crate::{
 use alvr_common::{ALVR_NAME, ALVR_VERSION, prelude::*};
 use alvr_session::SessionDesc;
 use alvr_sockets::{
-    AUDIO, ClientConfigPacket, ClientControlPacket, ClientHandshakePacket, ControlBuffer,
-    ControlBufferMut, HAPTICS, Haptics, HeadsetInfoPacket, INPUT, Input, PeerType, PrivateIdentity,
-    ProtoControlSocket, SenderBuffer, ServerControlPacket, ServerHandshakePacket,
-    StreamSocketBuilder, VIDEO, VideoFrameHeaderPacket, spawn_cancelable,
+    AUDIO, CONTROL_SILENCE_TIMEOUT, ClientConfigPacket, ClientControlPacket, ClientHandshakePacket,
+    ControlBuffer, ControlBufferMut, HANDSHAKE_STEP_TIMEOUT, HAPTICS, Haptics, HeadsetInfoPacket,
+    INPUT, Input, PeerType, PrivateIdentity, ProtoControlSocket, SenderBuffer, ServerControlPacket,
+    ServerHandshakePacket, StreamSocketBuilder, VIDEO, VideoFrameHeaderPacket, spawn_cancelable,
 };
 
 use futures::future::BoxFuture;
@@ -166,13 +166,16 @@ async fn connection_pipeline(
     );
 
     trace_err!(proto_socket.send(&(headset_info, server_ip)).await)?;
-    let config_packet = trace_err!(proto_socket.recv::<ClientConfigPacket>().await)?;
+    let config_packet = proto_socket
+        .recv_timeout::<ClientConfigPacket>(HANDSHAKE_STEP_TIMEOUT)
+        .await
+        .map_err(|e| format!("Error while waiting for the stream configuration: {e}"))?;
 
     let server_on_same_host = proto_socket.is_peer_on_same_host()?;
     let (control_sender, mut control_receiver) = proto_socket.split();
     let control_sender = Arc::new(Mutex::new(control_sender));
 
-    match control_receiver.recv().await {
+    match control_receiver.recv_timeout(HANDSHAKE_STEP_TIMEOUT).await {
         Ok(ServerControlPacket::StartStream) => {
             info!("Stream starting");
             // set_loading_message(
@@ -190,8 +193,14 @@ async fn connection_pipeline(
             return Ok(());
         }
         Err(e) => {
-            info!("Server disconnected. Cause: {}", e);
-            println!("Server disconnected. Cause: {}", e);
+            info!(
+                "Server disconnected before the stream started. Cause: {}",
+                e
+            );
+            println!(
+                "Server disconnected before the stream started. Cause: {}",
+                e
+            );
             // set_loading_message(
             //     &*java_vm,
             //     &*activity_ref,
@@ -622,70 +631,74 @@ async fn connection_pipeline(
         }
     };
 
-    let control_loop = {
-        // let java_vm = Arc::clone(&java_vm);
-        // let activity_ref = Arc::clone(&activity_ref);
-        async move {
-            let request_idr_msg =
-                ControlBuffer::<ClientControlPacket>::encoded(&ClientControlPacket::RequestIdr)?;
-            loop {
-                tokio::select! {
-                    _ = crate::IDR_REQUEST_NOTIFIER.notified() => {
-                        println!("Sending IDR Request!");
-                        control_sender.lock().await.send_buffer(&request_idr_msg).await?;
-                    }
-                    control_packet = control_receiver.recv() =>
-                        match control_packet {
-                            Ok(ServerControlPacket::Restarting) => {
-                                info!("Server restarting");
-                                println!("Server restarting");
-                                // set_loading_message(
-                                //     &*java_vm,
-                                //     &*activity_ref,
-                                //     hostname,
-                                //     SERVER_RESTART_MESSAGE
-                                // )?;
-                                break Ok(());
-                            }
-                            Ok(ServerControlPacket::TimeSync(data)) => {
-                                let time_sync = TimeSync {
-                                    type_: 7, // ALVR_PACKET_TYPE_TIME_SYNC
-                                    mode: data.mode,
-                                    serverTime: data.server_time,
-                                    clientTime: data.client_time,
-                                    sequence: 0,
-                                    packetsLostTotal: data.packets_lost_total,
-                                    packetsLostInSecond: data.packets_lost_in_second,
-                                    averageTotalLatency: 0,
-                                    averageSendLatency: data.average_send_latency,
-                                    averageTransportLatency: data.average_transport_latency,
-                                    averageDecodeLatency: data.average_decode_latency,
-                                    idleTime: data.idle_time,
-                                    fecFailure: data.fec_failure,
-                                    fecFailureInSecond: data.fec_failure_in_second,
-                                    fecFailureTotal: data.fec_failure_total,
-                                    fps: data.fps,
-                                    serverTotalLatency: data.server_total_latency,
-                                    trackingRecvFrameIndex: data.tracking_recv_frame_index,
-                                };
+    let idr_request_send_loop = async move {
+        let request_idr_msg =
+            ControlBuffer::<ClientControlPacket>::encoded(&ClientControlPacket::RequestIdr)?;
+        loop {
+            crate::IDR_REQUEST_NOTIFIER.notified().await;
+            println!("Sending IDR Request!");
+            control_sender
+                .lock()
+                .await
+                .send_buffer(&request_idr_msg)
+                .await?;
+        }
+    };
 
-                                unsafe {
-                                    crate::alxr_on_time_sync(&time_sync);
-                                }
-                            },
-                            Ok(_) => (),
-                            Err(e) => {
-                                info!("Server disconnected. Cause: {}", e);
-                                println!("Server disconnected. Cause: {}", e);
-                                // set_loading_message(
-                                //     &*java_vm,
-                                //     &*activity_ref,
-                                //     hostname,
-                                //     SERVER_DISCONNECTED_MESSAGE
-                                // )?;
-                                break Ok(());
-                            }
-                        }
+    // let java_vm = Arc::clone(&java_vm);
+    // let activity_ref = Arc::clone(&activity_ref);
+    let control_loop = async move {
+        loop {
+            // The server sends a keepalive every second.
+            match control_receiver.recv_timeout(CONTROL_SILENCE_TIMEOUT).await {
+                Ok(ServerControlPacket::Restarting) => {
+                    info!("Server restarting");
+                    println!("Server restarting");
+                    // set_loading_message(
+                    //     &*java_vm,
+                    //     &*activity_ref,
+                    //     hostname,
+                    //     SERVER_RESTART_MESSAGE
+                    // )?;
+                    break Ok(());
+                }
+                Ok(ServerControlPacket::TimeSync(data)) => {
+                    let time_sync = TimeSync {
+                        type_: 7, // ALVR_PACKET_TYPE_TIME_SYNC
+                        mode: data.mode,
+                        serverTime: data.server_time,
+                        clientTime: data.client_time,
+                        sequence: 0,
+                        packetsLostTotal: data.packets_lost_total,
+                        packetsLostInSecond: data.packets_lost_in_second,
+                        averageTotalLatency: 0,
+                        averageSendLatency: data.average_send_latency,
+                        averageTransportLatency: data.average_transport_latency,
+                        averageDecodeLatency: data.average_decode_latency,
+                        idleTime: data.idle_time,
+                        fecFailure: data.fec_failure,
+                        fecFailureInSecond: data.fec_failure_in_second,
+                        fecFailureTotal: data.fec_failure_total,
+                        fps: data.fps,
+                        serverTotalLatency: data.server_total_latency,
+                        trackingRecvFrameIndex: data.tracking_recv_frame_index,
+                    };
+
+                    unsafe {
+                        crate::alxr_on_time_sync(&time_sync);
+                    }
+                }
+                Ok(_) => (),
+                Err(e) => {
+                    info!("Server disconnected. Cause: {}", e);
+                    println!("Server disconnected. Cause: {}", e);
+                    // set_loading_message(
+                    //     &*java_vm,
+                    //     &*activity_ref,
+                    //     hostname,
+                    //     SERVER_DISCONNECTED_MESSAGE
+                    // )?;
+                    break Ok(());
                 }
             }
         }
@@ -723,6 +736,7 @@ async fn connection_pipeline(
 
         // keep these loops on the current task
         res = keepalive_sender_loop => res,
+        res = idr_request_send_loop => res,
         res = control_loop => res,
     }
 }
