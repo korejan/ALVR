@@ -5,7 +5,10 @@ mod stream_socket;
 use alvr_common::prelude::*;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 pub use control_socket::*;
 pub use packets::*;
@@ -14,6 +17,13 @@ pub use stream_socket::*;
 pub const LOCAL_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 pub const CONTROL_PORT: u16 = 9943;
 pub const MAX_HANDSHAKE_PACKET_SIZE_BYTES: usize = 4_000;
+
+/// Silence on the control socket (keepalives come every second) after which the peer is gone, as
+/// TCP alone takes minutes to notice. Rides out stalls of several seconds plus TCP's recovery.
+pub const CONTROL_SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest wait for the peer's next packet during connection setup; a live peer answers in ms.
+pub const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn client_stream_port(stream_port: u16, peers_on_same_host: bool) -> u16 {
     if peers_on_same_host {

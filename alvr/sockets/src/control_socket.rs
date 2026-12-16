@@ -6,8 +6,11 @@ use futures::{
     stream::{SplitSink, SplitStream},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{marker::PhantomData, net::IpAddr};
-use tokio::net::{TcpListener, TcpStream};
+use std::{future::Future, marker::PhantomData, net::IpAddr, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time,
+};
 use tokio_util::codec::Framed;
 
 pub struct ControlBuffer<T> {
@@ -72,6 +75,15 @@ impl<T: Serialize> ControlBuffer<T> {
     }
 }
 
+async fn with_timeout<T>(
+    timeout: Duration,
+    recv: impl Future<Output = StrResult<T>>,
+) -> StrResult<T> {
+    time::timeout(timeout, recv)
+        .await
+        .unwrap_or_else(|_| fmt_e!("Nothing received for {} seconds", timeout.as_secs()))
+}
+
 pub struct ControlSocketSender<T> {
     inner: SplitSink<Framed<TcpStream, Ldc>, Bytes>,
     _phantom: PhantomData<T>,
@@ -115,6 +127,11 @@ impl<R: DeserializeOwned> ControlSocketReceiver<R> {
             BINCODE_CONFIG
         ))?;
         Ok(packet)
+    }
+
+    /// Like `recv`, but a peer that stays silent for `timeout` is an error.
+    pub async fn recv_timeout(&mut self, timeout: Duration) -> StrResult<R> {
+        with_timeout(timeout, self.recv()).await
     }
 }
 
@@ -194,6 +211,11 @@ impl ProtoControlSocket {
             BINCODE_CONFIG
         ))?;
         Ok(packet)
+    }
+
+    /// Like `recv`, but a peer that stays silent for `timeout` is an error.
+    pub async fn recv_timeout<R: DeserializeOwned>(&mut self, timeout: Duration) -> StrResult<R> {
+        with_timeout(timeout, self.recv()).await
     }
 
     #[inline]
