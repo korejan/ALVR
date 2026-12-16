@@ -95,9 +95,8 @@ impl<S: Serialize> ControlSocketSender<S> {
     pub async fn send_buffer_mut(&mut self, buffer: &mut ControlBufferMut<S>) -> StrResult {
         let bytes = std::mem::take(&mut buffer.inner).freeze();
         let result = self.inner.send(bytes.clone()).await;
-        buffer.inner = bytes
-            .try_into_mut()
-            .expect("buffer refcount should be 1 after send");
+        // Takes the buffer back. Only copies after a failed send, which can leave `bytes` shared.
+        buffer.inner = bytes.into();
         trace_err!(result)
     }
 }
@@ -183,9 +182,7 @@ impl ProtoControlSocket {
     ) -> StrResult {
         let bytes = std::mem::take(&mut buffer.inner).freeze();
         let result = self.inner.send(bytes.clone()).await;
-        buffer.inner = bytes
-            .try_into_mut()
-            .expect("buffer refcount should be 1 after send");
+        buffer.inner = bytes.into();
         trace_err!(result)
     }
 
