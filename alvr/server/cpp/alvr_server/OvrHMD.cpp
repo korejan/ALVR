@@ -11,6 +11,7 @@
 #include "VSyncThread.h"
 #include "bindings.h"
 #include "include/openvr_math.h"
+#include <algorithm>
 #include <cfloat>
 
 #ifdef _WIN32
@@ -479,6 +480,11 @@ void OvrHmd::SetHiddenAreaMeshes(const ViewsConfigData &config,
         auto& dst_ham_vp = m_hiddenAreaMeshesVP[viewIdx];
         dst_ham_ndc.clear();
         dst_ham_vp.clear();
+        // Sent by the client: with an index out of range, this view gets no mesh.
+        if (std::any_of(src_ham.indices, src_ham.indices + src_ham.indexCount,
+                        [&](const unsigned int i) { return i >= src_ham.vertexCount; })) {
+            continue;
+        }
         dst_ham_ndc.reserve(src_ham.indexCount);
         dst_ham_vp.reserve(src_ham.indexCount);
         vr::HmdMatrix44_t proj_mat={};
