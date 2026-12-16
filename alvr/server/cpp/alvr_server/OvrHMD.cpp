@@ -428,6 +428,7 @@ void OvrHmd::StartStreaming() {
             vr::Prop_DisplayFrequency_Float,
             static_cast<float>(Settings::Instance().m_refreshRate));
         m_encoder = std::make_shared<CEncoder>(m_Listener, m_poseHistory);
+        m_encoder->OnStreamStart();
         m_encoder->Start();
 #endif
     }
