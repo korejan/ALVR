@@ -504,8 +504,10 @@ async fn connection_pipeline(
                     continue;
                 }
 
+                // Dropped locally, not a network loss, so it must not raise loss stats or FEC.
                 // Requested here, not when dropping: the keyframe then surely follows this packet.
                 if packet.dropped_unread {
+                    unsafe { crate::alxr_on_video_packets_skipped() };
                     crate::IDR_REQUEST_NOTIFIER.notify_one();
                 }
 
