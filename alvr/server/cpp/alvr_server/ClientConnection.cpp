@@ -134,6 +134,11 @@ void ClientConnection::FECSend(uint8_t *buf,
 }
 
 void ClientConnection::SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTimestampNs) {
+    // Nothing to send, and FECSend cannot lay out an empty frame.
+    if (len == 0) {
+        return;
+    }
+
     if (Settings::Instance().m_enableFec) {
         FECSend(buf, len, targetTimestampNs, mVideoFrameIndex);
     } else {
