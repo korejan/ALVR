@@ -18,10 +18,7 @@ use serde_json as json;
 use settings_schema::Switch;
 use std::{
     future,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -51,13 +48,12 @@ const NETWORK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const CLEANUP_PAUSE: Duration = Duration::from_millis(500);
 
 // close stream on Drop (manual disconnection or execution canceling)
-struct StreamCloseGuard {
-    is_connected: Arc<AtomicBool>,
-}
+struct StreamCloseGuard;
 
 impl Drop for StreamCloseGuard {
     fn drop(&mut self) {
-        self.is_connected.store(false, Ordering::Relaxed);
+        // Whichever way the stream ends, the engine has to leave the video stream.
+        unsafe { crate::alxr_on_server_disconnect() };
     }
 }
 
@@ -191,7 +187,6 @@ async fn connection_pipeline(
             info!("Server restarting");
             //set_loading_message(&*java_vm, &*activity_ref, hostname, SERVER_RESTART_MESSAGE)?;
             println!("{0}", SERVER_RESTART_MESSAGE);
-            unsafe { crate::alxr_on_server_disconnect() };
             return Ok(());
         }
         Err(e) => {
@@ -204,7 +199,6 @@ async fn connection_pipeline(
             //     SERVER_DISCONNECTED_MESSAGE,
             // )?;
             println!("{0}", SERVER_DISCONNECTED_MESSAGE);
-            unsafe { crate::alxr_on_server_disconnect() };
             return Ok(());
         }
         _ => {
@@ -243,7 +237,6 @@ async fn connection_pipeline(
         //     hostname,
         //     SERVER_DISCONNECTED_MESSAGE,
         // )?;
-        unsafe { crate::alxr_on_server_disconnect() };
         return Ok(());
     }
     println!("StreamReady");
@@ -262,10 +255,7 @@ async fn connection_pipeline(
     info!("Connected to server");
     println!("Connected to server");
 
-    let is_connected = Arc::new(AtomicBool::new(true));
-    let _stream_guard = StreamCloseGuard {
-        is_connected: Arc::clone(&is_connected),
-    };
+    let _stream_guard = StreamCloseGuard;
 
     // trace_err!(trace_err!(java_vm.attach_current_thread())?.call_method(
     //     &*activity_ref,
@@ -624,7 +614,6 @@ async fn connection_pipeline(
                     //     hostname,
                     //     SERVER_DISCONNECTED_MESSAGE,
                     // )?;
-                    unsafe { crate::alxr_on_server_disconnect() };
                     break Ok(());
                 }
 
@@ -656,7 +645,6 @@ async fn connection_pipeline(
                                 //     hostname,
                                 //     SERVER_RESTART_MESSAGE
                                 // )?;
-                                unsafe { crate::alxr_on_server_disconnect() };
                                 break Ok(());
                             }
                             Ok(ServerControlPacket::TimeSync(data)) => {
@@ -695,7 +683,6 @@ async fn connection_pipeline(
                                 //     hostname,
                                 //     SERVER_DISCONNECTED_MESSAGE
                                 // )?;
-                                unsafe { crate::alxr_on_server_disconnect() };
                                 break Ok(());
                             }
                         }
@@ -720,7 +707,6 @@ async fn connection_pipeline(
             //     SERVER_DISCONNECTED_MESSAGE
             // )?;
             println!("{0}", SERVER_DISCONNECTED_MESSAGE);
-            unsafe { crate::alxr_on_server_disconnect() };
             Ok(())
         },
         res = spawn_cancelable(game_audio_loop) => res,
@@ -783,7 +769,6 @@ pub async fn connection_lifecycle_loop(
                     //     &message,
                     // )
                     // .ok();
-                    unsafe { crate::alxr_on_server_disconnect() };
                 }
 
                 // let any running task or socket shutdown
