@@ -74,7 +74,9 @@ public:
 	}
 
 	void NetworkSend(uint64_t latencyUs) {
-		if (latencyUs > 5e5 || latencyUs == 0) // remove invalid latency, limit to 0.5s
+		if (latencyUs == 0) // not a measurement: the client reports 0 when it has none
+			return;
+		if (latencyUs > 5e5) // limit to 0.5s
 			latencyUs = 5e5;
 		if (m_sendLatency == 0) {
 			m_sendLatency = latencyUs;
@@ -120,8 +122,8 @@ public:
 						m_bitrate = 5; // minimum bitrate 5mbps
 					else
 						m_bitrate -= m_adaptiveBitrateDownRate;
-				} else if (latencyUs < m_adaptiveBitrateTarget - m_adaptiveBitrateThreshold) {
-					if (m_bitrate >= m_adaptiveBitrateMaximum - m_adaptiveBitrateUpRate)
+				} else if (latencyUs + m_adaptiveBitrateThreshold < m_adaptiveBitrateTarget) { // avoids unsigned wrap
+					if (m_bitrate >= m_adaptiveBitrateMaximum || m_adaptiveBitrateUpRate >= m_adaptiveBitrateMaximum - m_bitrate)
 						m_bitrate = m_adaptiveBitrateMaximum; // maximum bitrate
 					else if (m_bitrateSent > m_bitrate * m_adaptiveBitrateLightLoadThreshold * (m_framesPrevious == 0 ? m_refreshRate : m_framesPrevious) / m_refreshRate)
 						m_bitrate += m_adaptiveBitrateUpRate; // increase bitrate if sent mbps is higher than set bitrate threshold (set bitrate * load threshold * valid framerate)
