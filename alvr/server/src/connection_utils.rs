@@ -25,30 +25,34 @@ pub async fn search_client_loop<F: Future<Output = bool>>(
                 }
             };
 
+        let packet_bytes = &packet_buffer[..handshake_packet_size];
+
         let handshake_packet = if let Ok((HandshakePacket::Client(packet), _)) =
-            bincode::serde::decode_from_slice(
-                &packet_buffer[..handshake_packet_size],
-                BINCODE_CONFIG,
-            ) {
+            bincode::serde::decode_from_slice(packet_bytes, BINCODE_CONFIG)
+        {
             packet
-        } else if &packet_buffer[..5] == b"\x01ALVR" {
+        } else if packet_bytes.starts_with(b"\x01ALVR") {
             alvr_session::log_event(ServerEvent::ClientFoundWrongVersion(
                 "v11 or previous".into(),
             ));
-            return fmt_e!("ALVR client version is too old!");
-        } else if &packet_buffer[..4] == b"ALVR" {
+            warn!("ALVR client version is too old!");
+            continue;
+        } else if packet_bytes.starts_with(b"ALVR") {
             alvr_session::log_event(ServerEvent::ClientFoundWrongVersion(
                 "v12.x.x - v13.x.x".into(),
             ));
-            return fmt_e!("ALVR client version is too old!");
+            warn!("ALVR client version is too old!");
+            continue;
         } else {
             debug!("Found unrelated packet during client discovery");
             continue;
         };
 
+        // Report and skip unusable clients: another device must not end the search for ours.
         if handshake_packet.alvr_name != ALVR_NAME {
             alvr_session::log_event(ServerEvent::ClientFoundInvalid);
-            return fmt_e!("Error while identifying client");
+            warn!("Error while identifying client");
+            continue;
         }
 
         if !alvr_common::is_version_compatible(&handshake_packet.version) {
@@ -64,7 +68,8 @@ pub async fn search_client_loop<F: Future<Output = bool>>(
             alvr_session::log_event(ServerEvent::ClientFoundWrongVersion(
                 handshake_packet.version.to_string(),
             ));
-            return fmt_e!("Found ALVR client with incompatible version");
+            warn!("Found ALVR client with incompatible version");
+            continue;
         }
 
         if !client_found_cb(handshake_packet.clone()).await {
