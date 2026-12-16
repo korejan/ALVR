@@ -16,10 +16,11 @@ use alvr_session::{
     CodecType, FrameSize, OpenvrConfig, OpenvrPropValue, OpenvrPropertyKey, ServerEvent,
 };
 use alvr_sockets::{
-    AUDIO, ClientConfigPacket, ClientControlPacket, ControlBuffer, ControlBufferMut,
-    ControlSocketReceiver, ControlSocketSender, HAPTICS, Haptics, HeadsetInfoPacket, INPUT, Input,
-    PeerType, ProtoControlSocket, QuatF16, SenderBuffer, ServerControlPacket, StreamSocketBuilder,
-    VIDEO, Vec3F16, VideoFrameHeaderPacket, spawn_cancelable,
+    AUDIO, CONTROL_SILENCE_TIMEOUT, ClientConfigPacket, ClientControlPacket, ControlBuffer,
+    ControlBufferMut, ControlSocketReceiver, ControlSocketSender, HANDSHAKE_STEP_TIMEOUT, HAPTICS,
+    Haptics, HeadsetInfoPacket, INPUT, Input, PeerType, ProtoControlSocket, QuatF16, SenderBuffer,
+    ServerControlPacket, StreamSocketBuilder, VIDEO, Vec3F16, VideoFrameHeaderPacket,
+    spawn_cancelable,
 };
 use bytemuck::cast_slice_mut;
 use futures::future::{BoxFuture, Either};
@@ -121,8 +122,10 @@ async fn client_handshake(
         time::sleep(CONTROL_CONNECT_RETRY_PAUSE).await;
     };
 
-    let (headset_info, server_ip) =
-        trace_err!(proto_socket.recv::<(HeadsetInfoPacket, IpAddr)>().await)?;
+    let (headset_info, server_ip) = proto_socket
+        .recv_timeout::<(HeadsetInfoPacket, IpAddr)>(HANDSHAKE_STEP_TIMEOUT)
+        .await
+        .map_err(|e| format!("Error while waiting for the headset info: {e}"))?;
 
     let settings = SESSION_MANAGER.lock().get().to_settings();
 
@@ -641,7 +644,7 @@ async fn connection_pipeline() -> StrResult {
         .send(&ServerControlPacket::StartStream)
         .await?;
 
-    match control_receiver.recv().await {
+    match control_receiver.recv_timeout(HANDSHAKE_STEP_TIMEOUT).await {
         Ok(ClientControlPacket::StreamReady) => {}
         Ok(_) => {
             return fmt_e!("Got unexpected packet waiting for stream ack");
@@ -1072,7 +1075,8 @@ async fn connection_pipeline() -> StrResult {
 
     let control_loop = async move {
         loop {
-            match control_receiver.recv().await {
+            // Keepalives arrive every second. Timed per recv, so handling time is not silence.
+            match control_receiver.recv_timeout(CONTROL_SILENCE_TIMEOUT).await {
                 Ok(ClientControlPacket::PlayspaceSync(packet)) => {
                     if !is_tracking_ref_only {
                         playspace_sync_sender.send(packet).ok();
