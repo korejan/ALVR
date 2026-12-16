@@ -2,12 +2,15 @@ use super::{BINCODE_CONFIG, CONTROL_PORT, LOCAL_IP, Ldc, serialized_size};
 use alvr_common::prelude::*;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{
-    SinkExt, StreamExt,
+    SinkExt, Stream, StreamExt,
     stream::{SplitSink, SplitStream},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{marker::PhantomData, net::IpAddr};
-use tokio::net::{TcpListener, TcpStream};
+use std::{future::Future, io, marker::PhantomData, net::IpAddr, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{self, Instant},
+};
 use tokio_util::codec::Framed;
 
 pub struct ControlBuffer<T> {
@@ -72,6 +75,26 @@ impl<T: Serialize> ControlBuffer<T> {
     }
 }
 
+async fn recv_packet<T: DeserializeOwned>(
+    socket: &mut (impl Stream<Item = io::Result<BytesMut>> + Unpin),
+) -> StrResult<T> {
+    let packet_bytes = trace_err!(trace_none!(socket.next().await)?)?;
+    let (packet, _) = trace_err!(bincode::serde::decode_from_slice(
+        &packet_bytes,
+        BINCODE_CONFIG
+    ))?;
+    Ok(packet)
+}
+
+async fn with_timeout<T>(
+    timeout: Duration,
+    recv: impl Future<Output = StrResult<T>>,
+) -> StrResult<T> {
+    time::timeout(timeout, recv)
+        .await
+        .unwrap_or_else(|_| fmt_e!("Nothing received for {} seconds", timeout.as_secs()))
+}
+
 pub struct ControlSocketSender<T> {
     inner: SplitSink<Framed<TcpStream, Ldc>, Bytes>,
     _phantom: PhantomData<T>,
@@ -109,12 +132,44 @@ pub struct ControlSocketReceiver<T> {
 impl<R: DeserializeOwned> ControlSocketReceiver<R> {
     #[inline]
     pub async fn recv(&mut self) -> StrResult<R> {
-        let packet_bytes = trace_err!(trace_none!(self.inner.next().await)?)?;
-        let (packet, _) = trace_err!(bincode::serde::decode_from_slice(
-            &packet_bytes,
-            BINCODE_CONFIG
-        ))?;
-        Ok(packet)
+        recv_packet(&mut self.inner).await
+    }
+
+    /// Like `recv`, but a peer that stays silent for `timeout` is an error.
+    pub async fn recv_timeout(&mut self, timeout: Duration) -> StrResult<R> {
+        with_timeout(timeout, self.recv()).await
+    }
+
+    /// Like `recv_timeout`, but waits up to 3 times as long while `heard`, the count of packets on
+    /// the stream, goes up: after an outage TCP can stay silent for much longer than UDP.
+    pub async fn recv_while_heard(
+        &mut self,
+        timeout: Duration,
+        heard: impl Fn() -> u64,
+    ) -> StrResult<R> {
+        let start = Instant::now();
+        let silence = async {
+            let mut silent_since = start;
+            let mut last_heard = heard();
+            while silent_since.elapsed() < timeout {
+                time::sleep(timeout / 20).await;
+                let now_heard = heard();
+                if now_heard != last_heard {
+                    last_heard = now_heard;
+                    silent_since = Instant::now();
+                }
+            }
+        };
+        tokio::select! {
+            biased; // a packet that is already here counts, even if this runs late
+            result = self.recv() => return result,
+            () = silence => {}
+            () = time::sleep(3 * timeout) => {}
+        }
+        fmt_e!(
+            "No control packet received for {} seconds",
+            start.elapsed().as_secs()
+        )
     }
 }
 
@@ -188,12 +243,12 @@ impl ProtoControlSocket {
 
     #[inline]
     pub async fn recv<R: DeserializeOwned>(&mut self) -> StrResult<R> {
-        let packet_bytes = trace_err!(trace_none!(self.inner.next().await)?)?;
-        let (packet, _) = trace_err!(bincode::serde::decode_from_slice(
-            &packet_bytes,
-            BINCODE_CONFIG
-        ))?;
-        Ok(packet)
+        recv_packet(&mut self.inner).await
+    }
+
+    /// Like `recv`, but a peer that stays silent for `timeout` is an error.
+    pub async fn recv_timeout<R: DeserializeOwned>(&mut self, timeout: Duration) -> StrResult<R> {
+        with_timeout(timeout, self.recv()).await
     }
 
     #[inline]
@@ -212,5 +267,72 @@ impl ProtoControlSocket {
                 _phantom: PhantomData,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMEOUT: Duration = crate::CONTROL_SILENCE_TIMEOUT;
+
+    async fn connected_pair() -> (ControlSocketSender<u32>, ControlSocketReceiver<u32>) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let connect = TcpStream::connect(listener.local_addr().unwrap());
+        let (sending, receiving) = tokio::join!(connect, listener.accept());
+        let socket = |inner| ProtoControlSocket {
+            inner: Framed::new(inner, Ldc::new()),
+        };
+        let (sender, _) = socket(sending.unwrap()).split::<u32, u32>();
+        let (_, receiver) = socket(receiving.unwrap().0).split::<u32, u32>();
+        (sender, receiver)
+    }
+
+    // How long until a silent peer counts as gone, if packets arrive on the stream for `heard_for`?
+    async fn gone_after(heard_for: Duration) -> Duration {
+        let (_sender, mut receiver) = connected_pair().await;
+        let start = Instant::now();
+        let heard = || start.elapsed().min(heard_for).as_millis() as u64;
+        assert!(receiver.recv_while_heard(TIMEOUT, heard).await.is_err());
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_counts_from_when_the_peer_was_last_heard() {
+        assert_eq!(gone_after(Duration::ZERO).await, TIMEOUT);
+        assert_eq!(gone_after(TIMEOUT / 2).await, TIMEOUT * 3 / 2);
+        // The stream goes on, but the control socket is dead.
+        assert_eq!(gone_after(Duration::MAX).await, TIMEOUT * 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_packet_is_received_while_the_peer_is_heard() {
+        let (mut sender, mut receiver) = connected_pair().await;
+        let send = async {
+            time::sleep(TIMEOUT * 2).await;
+            sender.send(&7).await.unwrap();
+        };
+        let start = Instant::now();
+        let recv = receiver.recv_while_heard(TIMEOUT, || start.elapsed().as_millis() as u64);
+        assert_eq!(tokio::join!(recv, send).0, Ok(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_limit_is_kept_when_checks_run_late() {
+        let (mut sender, mut receiver) = connected_pair().await;
+        let start = Instant::now();
+        let recv = receiver.recv_while_heard(TIMEOUT, || start.elapsed().as_millis() as u64);
+        let send = async {
+            for _ in 0..59 {
+                time::advance(TIMEOUT / 20 + Duration::from_millis(8)).await;
+                tokio::task::yield_now().await; // to the check
+            }
+            time::advance(Duration::from_millis(200)).await;
+            assert!(start.elapsed() > TIMEOUT * 3);
+            sender.send(&7).await.unwrap();
+        };
+        assert!(tokio::join!(recv, send).0.is_err());
     }
 }

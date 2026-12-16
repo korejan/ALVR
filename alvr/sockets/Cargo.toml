@@ -18,12 +18,15 @@ futures = "0.3"
 governor = "0.10"
 nonzero_ext = "0.3"
 socket2 = "0.6"
-tokio = { version = "1", features = ["rt", "net", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["codec", "net"] }
 half = { version = "2", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 # Miscellaneous
 rand = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 rcgen = "0.14"
