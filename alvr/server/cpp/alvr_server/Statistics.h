@@ -42,11 +42,12 @@ public:
 		m_sendLatency = 0;
 	}
 
-	void CountPacket(int bytes) {
+	// Encoder thread, once per frame.
+	void CountPackets(uint64_t packets, uint64_t bytes) {
 		CheckAndResetSecond();
 
-		m_packetsSentTotal++;
-		m_packetsSentInSecond++;
+		m_packetsSentTotal += packets;
+		m_packetsSentInSecond += packets;
 		m_bitsSentTotal += bytes * 8;
 		m_bitsSentInSecond += bytes * 8;
 	}
@@ -86,7 +87,7 @@ public:
 		return m_packetsSentTotal;
 	}
 	uint64_t GetPacketsSentInSecond() {
-		return m_packetsSentInSecondPrev;
+		return IsSecondStale() ? 0 : m_packetsSentInSecondPrev;
 	}
 	uint64_t GetBitrate() {
 		return m_bitrate;
@@ -95,10 +96,10 @@ public:
 		return m_bitsSentTotal;
 	}
 	uint64_t GetBitsSentInSecond() {
-		return m_bitsSentInSecondPrev;
+		return IsSecondStale() ? 0 : m_bitsSentInSecondPrev;
 	}
 	float GetFPS() {
-		return m_framesPrevious;
+		return IsSecondStale() ? 0 : m_framesPrevious;
 	}
 	uint64_t GetTotalLatencyAverage() {
 		return m_totalLatency;
@@ -189,9 +190,20 @@ private:
 	void CheckAndResetSecond() {
 		time_t current = time(NULL);
 		if (m_current != current) {
-			m_current = current;
+			if (current - m_current > 1) {
+				// A whole second without frames: these counts are not the previous second's.
+				m_packetsSentInSecond = 0;
+				m_bitsSentInSecond = 0;
+				m_framesInSecond = 0;
+			}
 			ResetSecond();
+			m_current = current; // last: readers take the values as fresh from here on
 		}
+	}
+
+	// Only the encoder thread rolls the per-second values over: without frames they go stale.
+	bool IsSecondStale() {
+		return time(NULL) - m_current > 1;
 	}
 
 	uint64_t m_packetsSentTotal;

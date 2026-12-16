@@ -212,8 +212,6 @@ void RequestIDR() {
 
 void InputReceive(const TrackingInfo* data) {
     if (g_driver_provider.hmd && g_driver_provider.hmd->m_Listener) {
-        g_driver_provider.hmd->m_Listener->m_Statistics->CountPacket(sizeof(TrackingInfo));
-
         const uint64_t Current = GetSystemTimestampUs();
         TimeSync sendBuf = {};
         sendBuf.mode = 3;

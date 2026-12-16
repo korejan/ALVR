@@ -89,6 +89,7 @@ void ClientConnection::FECSend(uint8_t *buf,
     assert(ret == 0);
 
     int32_t dataRemain = static_cast<int32_t>(len);
+    const uint32_t firstPacket = videoPacketCounter;
 
     VideoFrame header = {
         .type = ALVR_PACKET_TYPE_VIDEO_FRAME,
@@ -113,7 +114,6 @@ void ClientConnection::FECSend(uint8_t *buf,
             ++videoPacketCounter;
 
             VideoSend(&header, payload, copyLength);
-            m_Statistics->CountPacket(sizeof(VideoFrame) + copyLength);
             ++header.fecIndex;
         }
     }
@@ -127,10 +127,14 @@ void ClientConnection::FECSend(uint8_t *buf,
             ++videoPacketCounter;
 
             VideoSend(&header, payload, copyLength);
-            m_Statistics->CountPacket(sizeof(VideoFrame) + copyLength);
             ++header.fecIndex;
         }
     }
+
+    // Once per frame. Padding is not sent: the payload bytes are the frame and the parity.
+    const uint32_t sentPackets = videoPacketCounter - firstPacket;
+    m_Statistics->CountPackets(sentPackets,
+                               sentPackets * sizeof(VideoFrame) + len + requiredParitySize);
 }
 
 void ClientConnection::SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTimestampNs) {
@@ -151,7 +155,7 @@ void ClientConnection::SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTime
         };
         VideoSend(&header, buf, len);
 
-        m_Statistics->CountPacket(sizeof(VideoFrame) + len);
+        m_Statistics->CountPackets(1, sizeof(VideoFrame) + len);
 
         this->videoPacketCounter++;
     }
@@ -160,8 +164,6 @@ void ClientConnection::SendVideo(uint8_t *buf, uint32_t len, uint64_t targetTime
 }
 
 void ClientConnection::ProcessTimeSync(const TimeSync &data) {
-    m_Statistics->CountPacket(sizeof(TrackingInfo));
-
     const TimeSync *const timeSync = &data;
     const std::uint64_t Current = GetSystemTimestampUs();
 
