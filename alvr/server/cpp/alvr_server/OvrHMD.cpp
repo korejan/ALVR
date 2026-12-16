@@ -389,6 +389,10 @@ void OvrHmd::StartStreaming() {
         // New connection to the encoder and listener that are already running.
         m_poseHistory->Clear();
         m_Listener->OnStreamStart();
+        // The new client cannot decode anything before a keyframe.
+        if (auto encoder = m_encoder) {
+            encoder->InsertIDR();
+        }
         return;
     }
 
