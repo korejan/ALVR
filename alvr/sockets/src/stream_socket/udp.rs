@@ -1,37 +1,89 @@
-use super::StreamId;
-use crate::{LOCAL_IP, Ldc};
+// Both UDP flavours, as fixed by their wire protocols: plain UDP puts a 4 byte big-endian length
+// before each packet; throttled UDP has none, paces its sends and connects the socket to the peer.
+
+use super::{LENGTH_PREFIX_SIZE, Occurrences, PacketQueues, ReceiveLog, throttled_udp::Throttle};
+use crate::LOCAL_IP;
 use alvr_common::prelude::*;
 use alvr_session::SocketBufferSize;
-use bytes::{Buf, Bytes, BytesMut};
-use futures::{
-    StreamExt,
-    stream::{SplitSink, SplitStream},
-};
+use bytes::{Buf, BytesMut};
 use std::{
-    collections::HashMap,
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tokio::{
-    net::UdpSocket,
-    sync::{Mutex, mpsc},
-};
-use tokio_util::udp::UdpFramed;
+use tokio::net::UdpSocket;
 
-const IPTOS_DSCP_EF: u32 = 0xb8;
+// Largest payload of a UDP datagram over IPv4 (65535 - 20 byte IP header - 8 byte UDP header).
+const MAX_DATAGRAM_PAYLOAD: usize = 65_507;
 
-#[allow(clippy::type_complexity)]
-#[derive(Clone)]
+// Free room before each receive, so no datagram is cut short (MAX_DATAGRAM_PAYLOAD rounded up).
+const MAX_DATAGRAM_SIZE: usize = 64 * 1024;
+// Packets are received into blocks this big, each reused in place once all its packets are dropped.
+const RECEIVE_BLOCK_SIZE: usize = 3 * MAX_DATAGRAM_SIZE;
+
 pub struct UdpStreamSendSocket {
-    pub peer_addr: SocketAddr,
-    pub inner: Arc<Mutex<SplitSink<UdpFramed<Ldc>, (Bytes, SocketAddr)>>>,
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    length_prefixed: bool,
+    throttle: Option<Throttle>,
+    oversize_packets: Occurrences,
+    failed_sends: Occurrences,
 }
 
-// peer_addr is needed to check that the packet comes from the desired device. Connecting directly
-// to the peer is not supported by UdpFramed.
+impl UdpStreamSendSocket {
+    /// Send one packet, starting with the length prefix (see `SenderBuffer`). One that cannot be
+    /// sent is dropped, not retried, so it cannot hold back the packets after it.
+    #[inline]
+    pub async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        let datagram = if self.length_prefixed {
+            packet
+        } else {
+            &packet[LENGTH_PREFIX_SIZE..]
+        };
+
+        if datagram.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(self.oversize(datagram.len()));
+        }
+
+        if let Some(throttle) = &self.throttle {
+            throttle.wait_for(datagram.len()).await;
+        }
+
+        let result = if self.length_prefixed {
+            self.socket.send_to(datagram, self.peer_addr).await
+        } else {
+            self.socket.send(datagram).await // connected to the peer, see `connect`
+        };
+        result.inspect_err(|e| self.failed(e))?;
+        Ok(())
+    }
+
+    #[cold]
+    fn oversize(&self, size: usize) -> io::Error {
+        if self.oversize_packets.next() == Some(1) {
+            warn!(
+                "Dropping a stream packet of {size} bytes: the largest that fits in a UDP \
+                datagram is {MAX_DATAGRAM_PAYLOAD}. Video frames this large need FEC enabled \
+                (it splits frames into small packets) or the TCP protocol. \
+                This is reported once per connection."
+            );
+        }
+        io::ErrorKind::InvalidInput.into()
+    }
+
+    // Logged sparsely: to a gone peer every other send is refused, so failures come at packet rate.
+    #[cold]
+    fn failed(&self, error: &io::Error) {
+        if let Some(count) = self.failed_sends.next() {
+            warn!("Dropped a stream packet, sending failed: {error} ({count} so far)");
+        }
+    }
+}
+
 pub struct UdpStreamReceiveSocket {
-    pub peer_addr: SocketAddr,
-    pub inner: SplitStream<UdpFramed<Ldc>>,
+    socket: Arc<UdpSocket>,
+    peer_addr: SocketAddr,
+    length_prefixed: bool,
 }
 
 // Create tokio socket, convert to socket2, apply settings, convert back to tokio. This is done to
@@ -44,50 +96,88 @@ pub async fn bind(
     let socket = UdpSocket::bind((LOCAL_IP, port)).await.map_err(err!())?;
     let socket = socket2::Socket::from(socket.into_std().map_err(err!())?);
 
-    super::set_socket_buffers(&socket, send_buffer_bytes, recv_buffer_bytes).ok();
-
-    socket.set_tos_v4(IPTOS_DSCP_EF).ok();
+    super::apply_socket_options(&socket, send_buffer_bytes, recv_buffer_bytes);
 
     UdpSocket::from_std(socket.into()).map_err(err!())
 }
 
+/// Split a bound socket into a stream to `peer_ip:port`. Throttled UDP (not `length_prefixed`)
+/// connects it, so the OS drops packets from other senders; for plain UDP the receive loop does.
 pub async fn connect(
     socket: UdpSocket,
     peer_ip: IpAddr,
     port: u16,
+    length_prefixed: bool,
+    throttle: Option<Throttle>,
 ) -> StrResult<(UdpStreamSendSocket, UdpStreamReceiveSocket)> {
-    let peer_addr = (peer_ip, port).into();
-    let socket = UdpFramed::new(socket, Ldc::new());
-    let (send_socket, receive_socket) = socket.split();
+    let peer_addr: SocketAddr = (peer_ip, port).into();
+    if !length_prefixed {
+        trace_err!(socket.connect(peer_addr).await)?;
+    }
+    let socket = Arc::new(socket);
 
     Ok((
         UdpStreamSendSocket {
+            socket: Arc::clone(&socket),
             peer_addr,
-            inner: Arc::new(Mutex::new(send_socket)),
+            length_prefixed,
+            throttle,
+            oversize_packets: Occurrences::default(),
+            failed_sends: Occurrences::default(),
         },
         UdpStreamReceiveSocket {
+            socket,
             peer_addr,
-            inner: receive_socket,
+            length_prefixed,
         },
     ))
 }
 
-pub async fn receive_loop(
-    mut socket: UdpStreamReceiveSocket,
-    packet_enqueuers: Arc<Mutex<HashMap<StreamId, mpsc::UnboundedSender<BytesMut>>>>,
-) -> StrResult {
-    while let Some(maybe_packet) = socket.inner.next().await {
-        let (mut packet_bytes, address) = trace_err!(maybe_packet)?;
+// A packet we sent was turned away (Linux reports it on connected sockets, Windows on any). It says
+// nothing about the packets that do arrive, so receiving goes on.
+fn is_send_refusal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
 
+pub async fn receive_loop(
+    socket: UdpStreamReceiveSocket,
+    packet_queues: &PacketQueues,
+) -> StrResult {
+    let mut buffer = BytesMut::new();
+    let log = ReceiveLog::default();
+
+    loop {
+        // The buffer is empty here. All of its capacity is free.
+        if buffer.capacity() < MAX_DATAGRAM_SIZE {
+            buffer.reserve(RECEIVE_BLOCK_SIZE);
+        }
+
+        let (size, address) = match socket.socket.recv_buf_from(&mut buffer).await {
+            Ok(received) => received,
+            Err(e) if is_send_refusal(&e) => continue,
+            Err(e) => return fmt_e!("Stream socket receive failed: {e}"),
+        };
+
+        // Drop datagrams from another device or that are not a whole packet, emptying the buffer.
         if address != socket.peer_addr {
+            buffer.clear();
+            continue;
+        }
+        if socket.length_prefixed
+            && (size < LENGTH_PREFIX_SIZE || buffer.get_u32() as usize != size - LENGTH_PREFIX_SIZE)
+        {
+            log.malformed(size);
+            buffer.clear();
             continue;
         }
 
-        let stream_id = packet_bytes.get_u16();
-        if let Some(enqueuer) = packet_enqueuers.lock().await.get_mut(&stream_id) {
-            trace_err!(enqueuer.send(packet_bytes))?;
-        }
+        let packet = buffer.split();
+        super::dispatch(packet_queues, packet, &log)?;
     }
-
-    Ok(())
 }
