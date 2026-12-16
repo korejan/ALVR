@@ -939,28 +939,27 @@ async fn connection_pipeline() -> StrResult {
         let mut receiver = stream_socket.subscribe_to_stream::<Input>(INPUT).await?;
         async move {
             loop {
-                let input = receiver.recv().await?.header;
+                let packet = receiver.recv().await?;
+                // Tracking older than what was already applied would move devices back in time.
+                if packet.is_late {
+                    continue;
+                }
+                let input = packet.header;
 
-                let head_motion = &input
-                    .device_motions
-                    .iter()
-                    .find(|(_, id)| *id == *HEAD_ID)
-                    .unwrap()
-                    .0;
-
-                let left_hand_motion = &input
-                    .device_motions
-                    .iter()
-                    .find(|(_, id)| *id == *LEFT_HAND_ID)
-                    .unwrap()
-                    .0;
-
-                let right_hand_motion = &input
-                    .device_motions
-                    .iter()
-                    .find(|(_, id)| *id == *RIGHT_HAND_ID)
-                    .unwrap()
-                    .0;
+                let find_motion = |device_id: u64| {
+                    input
+                        .device_motions
+                        .iter()
+                        .find(|(_, id)| *id == device_id)
+                        .map(|(motion, _)| motion)
+                };
+                let (Some(head_motion), Some(left_hand_motion), Some(right_hand_motion)) = (
+                    find_motion(*HEAD_ID),
+                    find_motion(*LEFT_HAND_ID),
+                    find_motion(*RIGHT_HAND_ID),
+                ) else {
+                    continue;
+                };
 
                 let tracking_info = TrackingInfo {
                     targetTimestampNs: input.target_timestamp.as_nanos() as _,
