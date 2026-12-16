@@ -17,6 +17,7 @@
 #include "bindings.h"
 #include "driverlog.h"
 #include "openvr_driver.h"
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -105,28 +106,31 @@ class DriverProvider : public vr::IServerTrackedDeviceProvider {
                 auto duration = haptics_info.fDurationSeconds;
                 auto amplitude = haptics_info.fAmplitude;
 
-                if (duration < Settings::Instance().m_hapticsMinDuration * 0.5)
-                    duration = Settings::Instance().m_hapticsMinDuration * 0.5;
+                if (!std::isfinite(amplitude) || amplitude < 0)
+                    continue;
 
-                amplitude =
-                    pow(amplitude *
-                            ((Settings::Instance().m_hapticsLowDurationAmplitudeMultiplier - 1) *
-                                 Settings::Instance().m_hapticsMinDuration *
-                                 Settings::Instance().m_hapticsLowDurationRange /
-                                 (pow(Settings::Instance().m_hapticsMinDuration *
-                                          Settings::Instance().m_hapticsLowDurationRange,
-                                      2) *
-                                      0.25 /
-                                      (duration -
-                                       0.5 * Settings::Instance().m_hapticsMinDuration *
-                                           (1 - Settings::Instance().m_hapticsLowDurationRange)) +
-                                  (duration -
-                                   0.5 * Settings::Instance().m_hapticsMinDuration *
-                                       (1 - Settings::Instance().m_hapticsLowDurationRange))) +
-                             1),
-                        1 - Settings::Instance().m_hapticsAmplitudeCurve);
-                duration =
-                    pow(Settings::Instance().m_hapticsMinDuration, 2) * 0.25 / duration + duration;
+                const auto &settings = Settings::Instance();
+                const auto minDuration = settings.m_hapticsMinDuration;
+                const auto lowRange = settings.m_hapticsLowDurationRange;
+                const auto lowMultiplier = settings.m_hapticsLowDurationAmplitudeMultiplier;
+
+                if (duration < minDuration * 0.5)
+                    duration = minDuration * 0.5;
+
+                const auto shifted = duration - 0.5 * minDuration * (1 - lowRange);
+                const auto boost =
+                    shifted > 0
+                        ? (lowMultiplier - 1) * minDuration * lowRange /
+                                  (pow(minDuration * lowRange, 2) * 0.25 / shifted +
+                                   shifted) +
+                              1
+                        : lowMultiplier;
+                amplitude = pow(amplitude * boost, 1 - settings.m_hapticsAmplitudeCurve);
+                duration = pow(minDuration, 2) * 0.25 / duration + duration;
+
+                if (!std::isfinite(duration) || duration <= 0 || !std::isfinite(amplitude) ||
+                    amplitude < 0)
+                    continue;
 
                 if (this->left_controller &&
                     haptics_info.containerHandle == this->left_controller->prop_container) {
