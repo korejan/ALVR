@@ -28,12 +28,14 @@ void ClientConnection::FECSend(uint8_t *buf,
                                uint32_t len,
                                uint64_t targetTimestampNs,
                                uint64_t videoFrameIndex) {
-    const uint32_t shardPackets = CalculateFECShardPackets(len, m_fecPercentage);
+    // Read once: OnFecFailure may change it, and layout, parity count and header must agree.
+    const uint32_t fecPercentage = static_cast<uint32_t>(m_fecPercentage.load());
+    const uint32_t shardPackets = CalculateFECShardPackets(len, fecPercentage);
 
     const uint32_t blockSize = shardPackets * ALVR_MAX_VIDEO_BUFFER_SIZE;
 
     const uint32_t dataShards = (len + blockSize - 1) / blockSize;
-    const uint32_t totalParityShards = CalculateParityShards(dataShards, m_fecPercentage);
+    const uint32_t totalParityShards = CalculateParityShards(dataShards, fecPercentage);
     const uint32_t totalShards = dataShards + totalParityShards;
 
     assert(totalShards <= DATA_SHARDS_MAX);
@@ -95,7 +97,7 @@ void ClientConnection::FECSend(uint8_t *buf,
         .sentTime = GetSystemTimestampUs(),
         .frameByteSize = len,
         .fecIndex = 0,
-        .fecPercentage = (uint16_t)m_fecPercentage,
+        .fecPercentage = (uint16_t)fecPercentage,
     };
     for (uint32_t i = 0; i < dataShards; ++i) {
         for (uint32_t j = 0; j < shardPackets; ++j) {
@@ -241,7 +243,7 @@ void ClientConnection::ProcessTimeSync(const TimeSync &data) {
                  m_Statistics->Get(1), // encodeLatency
                  m_Statistics->Get(2), // sendLatency
                  m_Statistics->Get(3), // decodeLatency
-                 m_fecPercentage,
+                 m_fecPercentage.load(),
                  m_reportedStatistics.fecFailureTotal,
                  m_reportedStatistics.fecFailureInSecond,
                  m_Statistics->Get(4), // clientFPS
@@ -289,7 +291,7 @@ void ClientConnection::OnFecFailure() {
     Debug("Listener::OnFecFailure()\n");
     const std::uint64_t timestamp = GetSteadyTimeStampUS();
     if (timestamp - m_lastFecFailure < CONTINUOUS_FEC_FAILURE) {
-        if (m_fecPercentage < MAX_FEC_PERCENTAGE) {
+        if (m_fecPercentage.load() < MAX_FEC_PERCENTAGE) {
             m_fecPercentage += 5;
         }
     }
