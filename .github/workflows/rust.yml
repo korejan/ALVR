@@ -70,6 +70,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "false"
+      # humbletim/setup-vulkan-sdk runs `unzip -d <dir> <ninja-win.zip>` whenever the
+      # SDK isn't cached, but Git for Windows dropped `unzip` from the runner images
+      # (actions/runner-images#15504). Shim that call with Windows' built-in bsdtar.
+      # Remove this step once images ship Git for Windows >= 2.98.0.
+      - name: Provide unzip for setup-vulkan-sdk
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            d="$RUNNER_TEMP/unzip-shim"
+            mkdir -p "$d"
+            printf '%s\n' '#!/bin/sh' 'exec /c/Windows/System32/tar.exe -xf "$3" -C "$2"' > "$d/unzip"
+            chmod +x "$d/unzip"
+            echo "$d" >> "$GITHUB_PATH"
+          fi
       - uses: humbletim/setup-vulkan-sdk@523828e49cd4afabce369c39c7ee6543a2b7a735
         with:
           vulkan-query-version: latest
