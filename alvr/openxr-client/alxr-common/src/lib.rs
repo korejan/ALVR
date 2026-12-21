@@ -420,7 +420,8 @@ lazy_static! {
     pub static ref RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
     static ref IDR_REQUEST_NOTIFIER: Notify = Notify::new();
     static ref IDR_REQUEST_MIN_INTERVAL_MS: AtomicU32 = AtomicU32::new(u32::MAX);
-    static ref IDR_PARSED: AtomicBool = AtomicBool::new(false);
+    // Set while a decoder waits for its first keyframe, so never in a headless client.
+    static ref WAITING_NEXT_IDR: AtomicBool = AtomicBool::new(false);
     static ref INPUT_SENDER: Mutex<Option<mpsc::UnboundedSender<Input>>> = Mutex::new(None);
     static ref VIEWS_CONFIG_SENDER: Mutex<Option<mpsc::UnboundedSender<ViewsConfig>>> =
         Mutex::new(None);
@@ -770,7 +771,7 @@ pub extern "C" fn user_presence_send(is_present: bool) {
 }
 
 pub extern "C" fn set_waiting_next_idr(waiting: bool) {
-    IDR_PARSED.store(!waiting, Ordering::Relaxed);
+    WAITING_NEXT_IDR.store(waiting, Ordering::Relaxed);
 }
 
 /// Asks for a keyframe once `min_interval_ms` has passed since the last request sent; 0: at once.

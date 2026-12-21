@@ -88,18 +88,27 @@ fn set_loading_message(
 }
 */
 
-// Waits until a keyframe request made with `request_idr` is due: its interval after `last_sent`.
+// The first keyframe is asked for again at this interval until it has arrived (it can be lost in
+// a burst at the start of the stream).
+const FIRST_IDR_RETRY_MS: u32 = 2000;
+
+// Waits until the next keyframe request is due, counted from the last one sent.
 async fn next_idr_request(last_sent: Option<Instant>) {
     let min_interval_ms = &crate::IDR_REQUEST_MIN_INTERVAL_MS;
     loop {
-        match (min_interval_ms.load(Ordering::Relaxed), last_sent) {
+        let mut wait_ms = min_interval_ms.load(Ordering::Relaxed);
+        if crate::WAITING_NEXT_IDR.load(Ordering::Relaxed) {
+            wait_ms = wait_ms.min(FIRST_IDR_RETRY_MS);
+        }
+        let wait = Duration::from_millis(wait_ms.into());
+        match (wait_ms, last_sent) {
             (u32::MAX, _) => crate::IDR_REQUEST_NOTIFIER.notified().await,
-            (_, None) => break,
-            (wait_ms, Some(last)) => tokio::select! {
-                _ = time::sleep_until(last + Duration::from_millis(wait_ms.into())) => break,
+            (_, Some(last)) if last.elapsed() < wait => tokio::select! {
+                _ = time::sleep_until(last + wait) => {}
                 // A request with a shorter interval cuts the wait short.
                 _ = crate::IDR_REQUEST_NOTIFIER.notified() => {}
             },
+            _ => break,
         }
     }
     // A request made just now is covered by the one about to be sent.
@@ -511,7 +520,6 @@ async fn connection_pipeline(
             .await?;
         let fec_enabled = settings.connection.enable_fec;
         async move {
-            let mut idr_request_deadline = None;
             let mut backlog = VideoBacklog::new(fec_enabled);
             loop {
                 // Once the stream has ended, nothing more goes to the decoder.
@@ -544,20 +552,6 @@ async fn connection_pipeline(
                     // it with a keyframe, no more often than its keyframe interval allows.
                     if packet.had_packet_loss {
                         crate::video_error_report_send();
-                    }
-                }
-
-                // Send again IDR packet every 2s in case it is missed
-                // (due to dropped burst of packets at the start of the stream or otherwise).
-                if !crate::IDR_PARSED.load(Ordering::Relaxed) {
-                    if let Some(deadline) = idr_request_deadline {
-                        if deadline < Instant::now() {
-                            println!("IDR_PARSED sending IDR request");
-                            crate::request_idr(0);
-                            idr_request_deadline = None;
-                        }
-                    } else {
-                        idr_request_deadline = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
 
@@ -869,7 +863,7 @@ pub async fn connection_lifecycle_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::request_idr;
+    use crate::{request_idr, set_waiting_next_idr};
 
     // How many ms from now the request is sent, None if not within 5 s.
     async fn sent_after(last_sent: Option<Instant>) -> Option<u64> {
@@ -888,6 +882,26 @@ mod tests {
     // One test: the requests are process-wide.
     #[tokio::test(start_paused = true)]
     async fn idr_requests_wait_out_their_interval() {
+        // Without a decoder no keyframe is needed: nothing is sent.
+        assert_eq!(sent_after(None).await, None);
+
+        // Until the first keyframe has arrived it is asked for every 2 s, sooner if something
+        // else asks.
+        set_waiting_next_idr(true);
+        assert_eq!(sent_after(None).await, Some(0));
+        assert_eq!(sent_after(Some(Instant::now())).await, Some(2000));
+        let last = Instant::now();
+        request_idr(1000);
+        assert_eq!(sent_after(Some(last)).await, Some(1000));
+        // It arrives during the wait: nothing is sent.
+        let last = Instant::now();
+        let arrives = async {
+            time::sleep(Duration::from_millis(500)).await;
+            set_waiting_next_idr(false);
+        };
+        let (sent, _) = tokio::join!(sent_after(Some(last)), arrives);
+        assert_eq!(sent, None);
+
         // The first of a connection goes at once, whatever its interval.
         request_idr(1000);
         assert_eq!(sent_after(None).await, Some(0));
