@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, mpsc as tmpsc},
+    sync::{Mutex, mpsc as tmpsc, oneshot},
     time::{self, Instant},
 };
 
@@ -504,6 +504,7 @@ async fn connection_pipeline(
         }
     };
 
+    let (video_stream_end, mut video_stream_ended) = oneshot::channel::<()>();
     let video_receive_loop = {
         let mut receiver = stream_socket
             .subscribe_to_stream::<VideoFrameHeaderPacket>(VIDEO)
@@ -513,7 +514,12 @@ async fn connection_pipeline(
             let mut idr_request_deadline = None;
             let mut backlog = VideoBacklog::new(fec_enabled);
             loop {
-                let packet = receiver.recv().await?;
+                // Once the stream has ended, nothing more goes to the decoder.
+                let packet = tokio::select! {
+                    biased;
+                    _ = &mut video_stream_ended => return Ok(()),
+                    packet = receiver.recv() => packet?,
+                };
 
                 if backlog.fell_behind(&packet.header, receiver.backlog(), std::time::Instant::now)
                 {
@@ -760,8 +766,11 @@ async fn connection_pipeline(
 
     let receive_loop = async move { stream_socket.receive_loop().await };
 
+    // Waited for below: the engine restarts its decoder, unguarded, for the next stream.
+    let mut video_task = tokio::spawn(video_receive_loop);
+
     // Run many tasks concurrently. Threading is managed by the runtime, for best performance.
-    tokio::select! {
+    let res = tokio::select! {
         res = spawn_cancelable(receive_loop) => {
             if let Err(e) = res {
                 info!("Server disconnected. Cause: {}", e);
@@ -785,14 +794,20 @@ async fn connection_pipeline(
         res = spawn_cancelable(views_config_send_loop) => res,
         res = spawn_cancelable(battery_send_loop) => res,
         res = spawn_cancelable(user_presence_send_loop) => res,
-        res = spawn_cancelable(video_receive_loop) => res,
+        // Already finished: must not be awaited again.
+        res = &mut video_task => return trace_err!(res)?,
         res = spawn_cancelable(haptics_receive_loop) => res,
 
         // keep these loops on the current task
         res = keepalive_sender_loop => res,
         res = idr_request_send_loop => res,
         res = control_loop => res,
-    }
+    };
+
+    drop(video_stream_end);
+    video_task.await.ok();
+
+    res
 }
 
 pub async fn connection_lifecycle_loop(
