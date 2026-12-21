@@ -590,6 +590,10 @@ async fn connection_pipeline(
             loop {
                 let packet = receiver.recv().await?.header;
 
+                if !packet.amplitude.is_finite() || packet.amplitude < 0.0 {
+                    continue;
+                }
+
                 unsafe {
                     crate::alxr_on_haptics_feedback(
                         packet.path,
