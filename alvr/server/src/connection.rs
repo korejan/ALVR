@@ -19,8 +19,8 @@ use alvr_sockets::{
     AUDIO, CONTROL_SILENCE_TIMEOUT, ClientConfigPacket, ClientControlPacket, ControlBuffer,
     ControlBufferMut, ControlSocketReceiver, ControlSocketSender, HANDSHAKE_STEP_TIMEOUT, HAPTICS,
     Haptics, HeadsetInfoPacket, INPUT, Input, PeerType, ProtoControlSocket, QuatF16, SenderBuffer,
-    ServerControlPacket, StreamSocketBuilder, VIDEO, Vec3F16, VideoFrameHeaderPacket,
-    spawn_cancelable,
+    ServerControlPacket, StreamReceiver, StreamSocketBuilder, VIDEO, Vec3F16,
+    VideoFrameHeaderPacket, spawn_cancelable,
 };
 use bytemuck::cast_slice_mut;
 use futures::future::{BoxFuture, Either};
@@ -560,6 +560,16 @@ impl Drop for StreamCloseGuard {
     }
 }
 
+#[cfg(windows)]
+fn set_audio_property(key: OpenvrPropertyKey, device_id: String) {
+    unsafe {
+        crate::SetOpenvrProperty(
+            *HEAD_ID,
+            crate::to_cpp_openvr_prop(key, OpenvrPropValue::String(device_id)),
+        );
+    }
+}
+
 // Guard to restore OpenVR audio device property on drop
 #[cfg(windows)]
 struct OpenvrAudioPropertyGuard {
@@ -570,16 +580,33 @@ struct OpenvrAudioPropertyGuard {
 #[cfg(windows)]
 impl Drop for OpenvrAudioPropertyGuard {
     fn drop(&mut self) {
-        unsafe {
-            crate::SetOpenvrProperty(
-                *HEAD_ID,
-                crate::to_cpp_openvr_prop(
-                    self.property_key.clone(),
-                    OpenvrPropValue::String(self.original_device_id.clone()),
-                ),
-            );
-        }
+        set_audio_property(
+            self.property_key.clone(),
+            std::mem::take(&mut self.original_device_id),
+        );
     }
+}
+
+// Tells SteamVR to record from `microphone_device`, the other end of `input_device`'s virtual
+// cable. The cable must not also carry the game audio, or the client hears its microphone.
+#[cfg(windows)]
+fn set_recording_device(
+    microphone_device: &AudioDevice,
+    input_device: &AudioDevice,
+    game_audio_device: Option<&AudioDevice>,
+) -> StrResult {
+    if let Some(device) = game_audio_device
+        && device.is_same_device(input_device)?
+    {
+        return fmt_e!("Game audio and microphone cannot point to the same device!");
+    }
+
+    set_audio_property(
+        OpenvrPropertyKey::AudioDefaultRecordingDeviceId,
+        alvr_audio::get_windows_device_id(microphone_device)?,
+    );
+
+    Ok(())
 }
 
 async fn connection_pipeline() -> StrResult {
@@ -704,6 +731,9 @@ async fn connection_pipeline() -> StrResult {
     unsafe { crate::InitializeStreaming() };
     let _stream_guard = StreamCloseGuard;
 
+    #[cfg(windows)]
+    let mut game_audio_device = None;
+
     let game_audio_loop: BoxFuture<_> = if let Switch::Enabled(desc) = settings.audio.game_audio {
         let device = AudioDevice::new(
             settings.audio.linux_backend,
@@ -715,6 +745,10 @@ async fn connection_pipeline() -> StrResult {
 
         #[cfg(windows)]
         let linux_backend = settings.audio.linux_backend;
+        #[cfg(windows)]
+        {
+            game_audio_device = Some(device.clone());
+        }
 
         Box::pin(async move {
             #[cfg(windows)]
@@ -729,21 +763,39 @@ async fn connection_pipeline() -> StrResult {
 
                 // Set the new device
                 let device_id = alvr_audio::get_windows_device_id(&device)?;
-                unsafe {
-                    crate::SetOpenvrProperty(
-                        *HEAD_ID,
-                        crate::to_cpp_openvr_prop(
-                            OpenvrPropertyKey::AudioDefaultPlaybackDeviceId,
-                            OpenvrPropValue::String(device_id),
-                        ),
-                    );
-                }
+                set_audio_property(OpenvrPropertyKey::AudioDefaultPlaybackDeviceId, device_id);
 
                 OpenvrAudioPropertyGuard {
                     property_key: OpenvrPropertyKey::AudioDefaultPlaybackDeviceId,
                     original_device_id,
                 }
             };
+
+            // PipeWire comes back, for example after a restart, and with the same sample rate. The
+            // stream goes on without sound until then.
+            #[cfg(target_os = "linux")]
+            if matches!(device, AudioDevice::PipeWire(_)) {
+                let mut last_failure = String::new();
+                loop {
+                    let start = time::Instant::now();
+                    let recording = alvr_audio::record_audio_loop(
+                        device.clone(),
+                        2,
+                        game_audio_sample_rate,
+                        mute_when_streaming,
+                        &mut sender,
+                    );
+                    if let Err(e) = recording.await {
+                        alvr_audio::log_failure(
+                            "Game audio",
+                            start.elapsed(),
+                            e,
+                            &mut last_failure,
+                        );
+                    }
+                    time::sleep_until(start + alvr_audio::DEVICE_RETRY_INTERVAL).await;
+                }
+            }
 
             // Fails if the default device's sample rate changed: the next connection tells it.
             alvr_audio::record_audio_loop(
@@ -762,25 +814,13 @@ async fn connection_pipeline() -> StrResult {
     let microphone_loop: BoxFuture<_> = if let Switch::Enabled(desc) = settings.audio.microphone {
         let input_device = AudioDevice::new(
             settings.audio.linux_backend,
-            desc.input_device_id,
+            desc.input_device_id.clone(),
             AudioDeviceType::VirtualMicrophoneInput,
         )?;
         let mut receiver = stream_socket.subscribe_to_stream(AUDIO).await?;
 
-        #[cfg(windows)]
-        let microphone_device_id = {
-            let microphone_device = AudioDevice::new(
-                settings.audio.linux_backend,
-                desc.output_device_id,
-                AudioDeviceType::VirtualMicrophoneOutput {
-                    matching_input_device_name: input_device.name()?,
-                },
-            )?;
-            alvr_audio::get_windows_device_id(&microphone_device)?
-        };
-
-        #[cfg(windows)]
         let linux_backend = settings.audio.linux_backend;
+        let input_device_id = desc.input_device_id;
 
         let sample_rate = if client_microphone_sample_rate != 0 {
             client_microphone_sample_rate
@@ -790,6 +830,15 @@ async fn connection_pipeline() -> StrResult {
         let config = desc.config;
 
         Box::pin(async move {
+            #[cfg(windows)]
+            let microphone_device = AudioDevice::new(
+                linux_backend,
+                desc.output_device_id.clone(),
+                AudioDeviceType::VirtualMicrophoneOutput {
+                    matching_input_device_name: input_device.name()?,
+                },
+            )?;
+
             #[cfg(windows)]
             let _audio_prop_guard = {
                 // Get original default recording device ID to restore on drop
@@ -801,15 +850,11 @@ async fn connection_pipeline() -> StrResult {
                 let original_device_id = alvr_audio::get_windows_device_id(&default_device)?;
 
                 // Set the new device
-                unsafe {
-                    crate::SetOpenvrProperty(
-                        *HEAD_ID,
-                        crate::to_cpp_openvr_prop(
-                            OpenvrPropertyKey::AudioDefaultRecordingDeviceId,
-                            OpenvrPropValue::String(microphone_device_id),
-                        ),
-                    );
-                }
+                set_recording_device(
+                    &microphone_device,
+                    &input_device,
+                    game_audio_device.as_ref(),
+                )?;
 
                 OpenvrAudioPropertyGuard {
                     property_key: OpenvrPropertyKey::AudioDefaultRecordingDeviceId,
@@ -817,7 +862,33 @@ async fn connection_pipeline() -> StrResult {
                 }
             };
 
-            alvr_audio::play_audio_loop(input_device, 1, sample_rate, config, &mut receiver).await
+            let mut is_first_try = true;
+            let play = async move |receiver: &mut StreamReceiver<()>| {
+                let device = if std::mem::take(&mut is_first_try) {
+                    input_device.clone()
+                } else {
+                    let device = input_device.find_again(
+                        linux_backend,
+                        input_device_id.clone(),
+                        AudioDeviceType::VirtualMicrophoneInput,
+                    )?;
+                    #[cfg(windows)]
+                    set_recording_device(
+                        &microphone_device.find_again(
+                            linux_backend,
+                            desc.output_device_id.clone(),
+                            AudioDeviceType::VirtualMicrophoneOutput {
+                                matching_input_device_name: device.name()?,
+                            },
+                        )?,
+                        &device,
+                        game_audio_device.as_ref(),
+                    )?;
+                    device
+                };
+                alvr_audio::play_audio_loop(device, 1, sample_rate, config, receiver).await
+            };
+            alvr_audio::play_with_retries("Microphone playback", &mut receiver, play).await
         })
     } else {
         Box::pin(future::pending())

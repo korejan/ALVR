@@ -73,6 +73,7 @@ impl AudioDeviceType {
     }
 }
 
+#[derive(Clone)]
 pub enum AudioDevice {
     #[cfg(not(target_os = "android"))]
     Cpal(cpal_audio::CpalAudioDevice),
@@ -111,6 +112,25 @@ impl AudioDevice {
             Self::PipeWire(d) => d.name(),
             #[cfg(target_os = "android")]
             Self::None => Ok("Android Audio".to_owned()),
+        }
+    }
+
+    /// Looks up a setting's device again after it was removed. By index it must be the same device,
+    /// as any other can have moved there.
+    pub fn find_again(
+        &self,
+        linux_backend: alvr_session::LinuxAudioBackend,
+        id: alvr_session::AudioDeviceId,
+        device_type: AudioDeviceType,
+    ) -> StrResult<Self> {
+        match (self, &id) {
+            #[cfg(not(target_os = "android"))]
+            (Self::Cpal(d), alvr_session::AudioDeviceId::Index(_)) => {
+                d.find_same(linux_backend, device_type).map(Self::Cpal)
+            }
+            #[cfg(target_os = "linux")]
+            (Self::PipeWire(_), _) => Ok(self.clone()),
+            _ => Self::new(linux_backend, id, device_type),
         }
     }
 

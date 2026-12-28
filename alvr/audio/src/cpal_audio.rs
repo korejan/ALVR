@@ -65,6 +65,7 @@ pub fn get_devices_list(linux_backend: LinuxAudioBackend) -> StrResult<AudioDevi
     Ok(AudioDevicesList { output, input })
 }
 
+#[derive(Clone)]
 pub struct CpalAudioDevice {
     inner: Device,
 
@@ -142,6 +143,19 @@ impl CpalAudioDevice {
 
     pub fn is_same_device(&self, other: &Self) -> StrResult<bool> {
         Ok(get_identity(&self.inner)? == get_identity(&other.inner)?)
+    }
+
+    pub fn find_same(
+        &self,
+        linux_backend: LinuxAudioBackend,
+        device_type: AudioDeviceType,
+    ) -> StrResult<Self> {
+        let identity = get_identity(&self.inner)?;
+        let inner = trace_err!(get_host(linux_backend)?.devices())?
+            .find(|d| get_identity(d).is_ok_and(|id| id == identity))
+            .ok_or("The audio device chosen by index is gone")?;
+
+        Ok(Self { inner, device_type })
     }
 }
 

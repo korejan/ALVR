@@ -64,6 +64,7 @@ impl Drop for ShutdownSender {
 /// Note: PipeWire handles actual device routing at the session manager level
 /// (e.g., WirePlumber). This struct stores the requested device identifier,
 /// but actual routing is configured externally via tools like pavucontrol or qpwgraph.
+#[derive(Clone)]
 pub struct PipeWireAudioDevice {
     name: String,
     #[allow(dead_code)]
