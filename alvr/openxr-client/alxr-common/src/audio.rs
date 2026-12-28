@@ -11,7 +11,6 @@ mod android {
     use parking_lot::Mutex;
     use std::{
         collections::VecDeque,
-        mem,
         sync::{Arc, mpsc as smpsc},
         thread,
     };
@@ -34,20 +33,13 @@ mod android {
             _: &mut dyn AudioInputStreamSafe,
             frames: &[i16],
         ) -> DataCallbackResult {
-            // Get recycled buffer or create new one (grows organically like Vec)
+            let data = bytemuck::cast_slice(frames);
             let mut buffer = self
                 .recycle_receiver
                 .try_recv()
-                .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, 0).unwrap());
+                .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, data.len()).unwrap());
             // encode() clears buffer and returns lock to payload portion
-            let mut samples = buffer.encode(&()).unwrap();
-            samples.reserve(frames.len() * mem::size_of::<i16>());
-
-            for frame in frames {
-                samples.extend_from_slice(&frame.to_ne_bytes());
-            }
-
-            drop(samples); // Release lock before sending
+            buffer.encode(&()).unwrap().extend_from_slice(data);
             self.sender.send(buffer).ok();
 
             DataCallbackResult::Continue
@@ -76,7 +68,8 @@ mod android {
     pub async fn record_audio_loop(mut sender: StreamSender<()>) -> StrResult {
         let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
         let (data_sender, mut data_receiver) = tmpsc::unbounded_channel::<SenderBuffer<()>>();
-        let (recycle_sender, recycle_receiver) = smpsc::channel::<SenderBuffer<()>>();
+        let (recycle_sender, recycle_receiver) =
+            smpsc::sync_channel::<SenderBuffer<()>>(alvr_audio::MAX_RECYCLED_BUFFERS);
 
         // Query the actual sample rate from the device
         let actual_sample_rate = get_input_sample_rate()?;
@@ -108,7 +101,7 @@ mod android {
         // Receive pre-filled buffers from callback, send over network, recycle
         while let Some(mut buffer) = data_receiver.recv().await {
             sender.send_buffer_ref(&mut buffer).await.ok();
-            recycle_sender.send(buffer).ok();
+            recycle_sender.try_send(buffer).ok(); // One too many is freed here.
         }
 
         Ok(())

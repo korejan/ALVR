@@ -40,7 +40,10 @@ use pipewire::{
 };
 use tokio::sync::mpsc as tmpsc;
 
-use crate::{AudioDeviceType, AudioDevicesList, get_next_frame_batch, receive_samples_loop};
+use crate::{
+    AudioDeviceType, AudioDevicesList, MAX_RECYCLED_BUFFERS, get_next_frame_batch,
+    receive_samples_loop,
+};
 
 /// Zero-sized shutdown signal sent to PipeWire threads.
 struct Shutdown;
@@ -160,7 +163,7 @@ pub async fn record_audio_loop(
 
     let (data_tx, mut data_rx) = tmpsc::unbounded_channel::<StrResult<SenderBuffer<()>>>();
     let (shutdown_tx, shutdown_rx) = pw::channel::channel::<Shutdown>();
-    let (recycle_tx, recycle_rx) = smpsc::channel::<SenderBuffer<()>>();
+    let (recycle_tx, recycle_rx) = smpsc::sync_channel::<SenderBuffer<()>>(MAX_RECYCLED_BUFFERS);
 
     let handle = thread::spawn(move || {
         if let Err(e) = run_capture_loop(
@@ -181,7 +184,7 @@ pub async fn record_audio_loop(
     while let Some(result) = data_rx.recv().await {
         let mut buffer = result?;
         sender.send_buffer_ref(&mut buffer).await.ok();
-        recycle_tx.send(buffer).ok();
+        recycle_tx.try_send(buffer).ok(); // One too many is freed here.
     }
 
     drop(shutdown_tx);
@@ -263,10 +266,9 @@ fn run_capture_loop(
 
                 if let Some(audio_data) = data.data() {
                     if size > 0 && offset + size <= audio_data.len() {
-                        // Get recycled buffer or create new one (grows organically like Vec)
                         let mut buffer = recycle_rx
                             .try_recv()
-                            .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, 0).unwrap());
+                            .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, size).unwrap());
                         // encode() clears buffer and returns lock to payload portion
                         let mut samples = buffer.encode(&()).unwrap();
                         samples.extend_from_slice(&audio_data[offset..offset + size]);

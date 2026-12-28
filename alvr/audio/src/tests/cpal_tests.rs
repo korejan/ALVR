@@ -226,10 +226,8 @@ fn capture_downmixes_i24_from_low_24_bits() {
                 cpal::I24::new(left).unwrap(),
                 cpal::I24::new(right).unwrap(),
             );
-            assert_eq!(
-                downmix_i24_capture_samples(left, right),
-                downmix_capture_samples(left, right)
-            );
+            let average = (left.to_sample::<f64>() + right.to_sample::<f64>()) * 0.5;
+            assert_eq!(downmix_integers(left, right), average.to_sample::<i16>());
         }
     }
 

@@ -23,7 +23,10 @@ use windows::Win32::{
     System::Com::{CLSCTX_ALL, CoIncrementMTAUsage, CoTaskMemFree},
 };
 
-use crate::{AudioDeviceType, AudioDevicesList, get_next_frame_batch, receive_samples_loop};
+use crate::{
+    AudioDeviceType, AudioDevicesList, MAX_RECYCLED_BUFFERS, get_next_frame_batch,
+    receive_samples_loop,
+};
 
 const VIRTUAL_MICROPHONE_PAIRS: &[(&str, &str)] = &[
     ("CABLE Input", "CABLE Output"),
@@ -210,6 +213,7 @@ fn get_capture_sample_format(config: &SupportedStreamConfig) -> StrResult<Sample
     }
 }
 
+// `samples` has to be empty.
 #[inline]
 fn convert_capture_samples<T>(
     data: &cpal::Data,
@@ -226,47 +230,35 @@ fn convert_capture_samples<T>(
         return;
     }
 
-    let required_capacity = data.len() / input_channels as usize * output_channels as usize * 2;
-    let current_len = samples.len();
-    if samples.capacity() < required_capacity {
-        samples.reserve(required_capacity - current_len);
-    }
-
     let data = data.as_slice::<T>().unwrap();
-    samples.resize(current_len + required_capacity, 0);
-    let output = &mut samples[current_len..];
+    let bytes_count = data.len() / input_channels as usize * output_channels as usize * 2;
+    samples.resize(bytes_count, 0);
     if input_channels == 1 && output_channels == 2 {
-        for (sample, frame) in data.iter().zip(output.chunks_exact_mut(4)) {
+        for (sample, frame) in data.iter().zip(samples.chunks_exact_mut(4)) {
             let bytes = sample.to_sample::<i16>().to_ne_bytes();
             frame[..2].copy_from_slice(&bytes);
             frame[2..].copy_from_slice(&bytes);
         }
     } else if input_channels == 2 && output_channels == 1 {
-        for (frame, sample) in data.chunks_exact(2).zip(output.chunks_exact_mut(2)) {
+        for (frame, sample) in data.chunks_exact(2).zip(samples.chunks_exact_mut(2)) {
             sample.copy_from_slice(&downmix(frame[0], frame[1]).to_ne_bytes());
         }
     } else {
-        for (sample, destination) in data.iter().zip(output.chunks_exact_mut(2)) {
+        for (sample, destination) in data.iter().zip(samples.chunks_exact_mut(2)) {
             destination.copy_from_slice(&sample.to_sample::<i16>().to_ne_bytes());
         }
     }
 }
 
+// Averages as i32 and keeps the upper 16 bits. This also drops the unused top byte of I24, which
+// cpal passes on from ALSA S24_LE without sign extension.
 #[inline(always)]
-fn downmix_capture_samples<T: Sample>(left: T, right: T) -> i16
+fn downmix_integers<T: Sample>(left: T, right: T) -> i16
 where
-    f64: cpal::FromSample<T>,
+    i32: cpal::FromSample<T>,
 {
-    ((left.to_sample::<f64>() + right.to_sample::<f64>()) * 0.5).to_sample::<i16>()
-}
-
-// cpal passes ALSA S24_LE data through unchanged, without sign-extending the unused top byte of
-// the 32-bit container, so only the low 24 bits are used, like I24::to_sample::<i16>() does.
-// Same result as downmix_capture_samples for sign-extended samples, without the f64 round-trip.
-#[inline(always)]
-fn downmix_i24_capture_samples(left: cpal::I24, right: cpal::I24) -> i16 {
-    let sign_extend = |sample: cpal::I24| (sample.inner() << 8) >> 8;
-    ((sign_extend(left) + sign_extend(right)) / 512) as i16
+    let sum = i64::from(left.to_sample::<i32>()) + i64::from(right.to_sample::<i32>());
+    (sum / (1 << 17)) as i16
 }
 
 #[inline]
@@ -289,28 +281,28 @@ fn convert_capture_data(
             input_channels,
             output_channels,
             samples,
-            |left: i16, right: i16| ((left as i32 + right as i32) / 2) as i16,
+            downmix_integers::<i16>,
         ),
         SampleFormat::I24 => convert_capture_samples(
             data,
             input_channels,
             output_channels,
             samples,
-            downmix_i24_capture_samples,
+            downmix_integers::<cpal::I24>,
         ),
         SampleFormat::I32 => convert_capture_samples(
             data,
             input_channels,
             output_channels,
             samples,
-            downmix_capture_samples::<i32>,
+            downmix_integers::<i32>,
         ),
         SampleFormat::F64 => convert_capture_samples(
             data,
             input_channels,
             output_channels,
             samples,
-            downmix_capture_samples::<f64>,
+            |left: f64, right: f64| ((left + right) * 0.5).to_sample::<i16>(),
         ),
         _ => unreachable!(),
     }
@@ -376,7 +368,8 @@ pub async fn record_audio_loop(
     let (data_sender, mut data_receiver) =
         tmpsc::unbounded_channel::<StrResult<SenderBuffer<()>>>();
     let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
-    let (recycle_sender, recycle_receiver) = smpsc::channel::<SenderBuffer<()>>();
+    let (recycle_sender, recycle_receiver) =
+        smpsc::sync_channel::<SenderBuffer<()>>(MAX_RECYCLED_BUFFERS);
 
     let thread_callback = {
         let data_sender = data_sender.clone();
@@ -393,17 +386,19 @@ pub async fn record_audio_loop(
                 {
                     let data_sender = data_sender.clone();
                     move |data, _| {
-                        // Get recycled buffer or create new one (grows organically like Vec)
+                        let frames_count = data.len() / config.channels() as usize;
+                        let size = frames_count * channels_count as usize * 2;
                         let mut buffer = recycle_receiver
                             .try_recv()
-                            .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, 0).unwrap());
+                            .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, size).unwrap());
 
-                        // encode() clears buffer and returns lock to payload portion
-                        let mut samples = buffer.encode(&()).unwrap();
+                        convert_capture_data(
+                            data,
+                            config.channels(),
+                            channels_count,
+                            &mut buffer.encode(&()).unwrap(),
+                        );
 
-                        convert_capture_data(data, config.channels(), channels_count, &mut samples);
-
-                        drop(samples); // Release lock before sending
                         data_sender.send(Ok(buffer)).ok();
                     }
                 },
@@ -447,7 +442,7 @@ pub async fn record_audio_loop(
     while let Some(maybe_buffer) = data_receiver.recv().await {
         let mut buffer = maybe_buffer?;
         sender.send_buffer_ref(&mut buffer).await.ok();
-        recycle_sender.send(buffer).ok();
+        recycle_sender.try_send(buffer).ok(); // One too many is freed here.
     }
 
     Ok(())

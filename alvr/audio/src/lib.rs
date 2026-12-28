@@ -278,6 +278,10 @@ fn push_packet_samples(
     }
 }
 
+/// Over two seconds of audio at 10 ms each, enough to reuse them after a network stall. Fixed, as
+/// a queue that grows frees memory in the audio callback.
+pub const MAX_RECYCLED_BUFFERS: usize = 256;
+
 // The receive loop is resposible for ensuring smooth transitions in case of disruptions (buffer
 // underflow, overflow, packet loss). In case the computation takes too much time, the audio
 // callback will gracefully handle an interruption, and the callback timing and sound wave
