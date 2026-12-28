@@ -80,7 +80,7 @@ define({
     "_root_audio_microphone.name": "헤드셋 마이크 전송",
     // "_root_audio_microphone.description": use "_root_audio_microphone_enabled.description"
     "_root_audio_microphone_enabled.description":
-        "헤드셋 마이크를 SteamVr로 전송합니다. \nVB-CABLE Virtual Audio Device 혹은 유사한 가상 오디오 장치가 필요합니다.\nThe virtual microphone input is the recording device, the virtual microphone output is the audio rendering device, which is used to configure SteamVR microphone.",
+        "헤드셋 마이크를 SteamVr로 전송합니다. \nWindows에서는 VB-CABLE Virtual Audio Device 혹은 유사한 가상 오디오 장치가 필요합니다.\nThe virtual microphone input is the audio rendering device, the virtual microphone output is the recording device, which is used to configure SteamVR microphone.\nPipeWire를 사용하는 Linux에서는 헤드셋이 연결되어 있는 동안 마이크가 입력 장치 'ALXR Microphone'으로 나타납니다. 다른 마이크가 있으면 보통 그 마이크가 기본 장치로 유지되므로 직접 선택하세요.\nALSA 또는 JACK을 사용하는 Linux에서는 가상 마이크 입력을 직접 선택해야 합니다.",
     "_root_audio_microphone_content_inputDeviceDropdown.name": "가상 마이크 입력 장치를 선택",
     "_root_audio_microphone_content_inputDeviceDropdown.description":
         "Output device used to render the microphone audio.",

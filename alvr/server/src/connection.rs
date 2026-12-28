@@ -776,6 +776,10 @@ async fn connection_pipeline() -> StrResult {
             #[cfg(target_os = "linux")]
             if matches!(device, AudioDevice::PipeWire(_)) {
                 let mut last_failure = String::new();
+                info!(
+                    "Capturing audio device \"{}\" with PipeWire",
+                    device.name()?
+                );
                 loop {
                     let start = time::Instant::now();
                     let recording = alvr_audio::record_audio_loop(

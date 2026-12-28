@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", features = ["jack"] }
 rodio = { git = "https://github.com/RustAudio/rodio", rev = "49a3fa0b71d31823405ef12ec5327b4aa33fccfb" }
-pipewire = "0.10"
+pipewire = { version = "0.10", features = ["v0_3_44"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 cpal = "0.18.2"

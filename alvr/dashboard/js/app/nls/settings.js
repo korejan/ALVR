@@ -170,7 +170,7 @@ define({
         "_root_audio_microphone.name": "Stream headset microphone",
         // "_root_audio_microphone.description": use "_root_audio_microphone_enabled.description"
         "_root_audio_microphone_enabled.description":
-            "Streams the headset microphone to SteamVR. \nTo make the microphone work you need to install VB-CABLE Virtual Audio Device or another equivalent software.\nThe virtual microphone input is the recording device, the virtual microphone output is the audio rendering device, which is used to configure SteamVR microphone.",
+            "Streams the headset microphone to SteamVR. \nOn Windows you need to install VB-CABLE Virtual Audio Device or another equivalent software. The virtual microphone input is the audio rendering device, the virtual microphone output is the recording device, which is used to configure SteamVR microphone.\nOn Linux with PipeWire, the microphone is the input device 'ALXR Microphone' while the headset is connected: select it if you also have another microphone, which usually stays the default.\nOn Linux with ALSA or JACK, you have to select the virtual microphone input yourself.",
         "_root_audio_microphone_content_inputDeviceDropdown.name":
             "Select virtual microphone input",
         "_root_audio_microphone_content_inputDeviceDropdown.description":

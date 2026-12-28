@@ -13,12 +13,20 @@
 //! - `Arc<Mutex<VecDeque<f32>>>` for shared sample buffer (playback only)
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::Cursor,
     mem,
+    rc::Rc,
     sync::{Arc, mpsc as smpsc},
     thread,
+    time::Duration,
 };
+
+const VIRTUAL_MIC_NODE_NAME: &str = "ALXR-Microphone";
+const VIRTUAL_MIC_DESCRIPTION: &str = "ALXR Microphone";
+
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(3);
 
 use alvr_common::prelude::*;
 use alvr_session::AudioConfig;
@@ -27,15 +35,24 @@ use parking_lot::Mutex;
 use pipewire::{
     self as pw,
     context::ContextRc,
-    core::CoreRc,
     main_loop::MainLoopRc,
     spa::{
         param::audio::{AudioFormat, AudioInfoRaw},
         pod::{Object, Pod, Property, Value, serialize::PodSerializer},
-        sys::{SPA_PARAM_EnumFormat, SPA_TYPE_OBJECT_Format},
+        sys::{
+            SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_MONO,
+            SPA_AUDIO_MAX_CHANNELS, SPA_PARAM_EnumFormat, SPA_TYPE_OBJECT_Format,
+        },
         utils::Direction,
     },
     stream::{StreamFlags, StreamRc, StreamState},
+    types::ObjectType,
+};
+use pipewire::{
+    core::CoreRc,
+    link::Link as PwLink,
+    node::Node as PwNode,
+    proxy::{Proxy, ProxyListener, ProxyListenerLocalBuilder, ProxyT},
 };
 use tokio::sync::mpsc as tmpsc;
 
@@ -61,30 +78,36 @@ impl Drop for ShutdownSender {
 
 /// Represents a PipeWire audio device.
 ///
-/// Note: PipeWire handles actual device routing at the session manager level
-/// (e.g., WirePlumber). This struct stores the requested device identifier,
-/// but actual routing is configured externally via tools like pavucontrol or qpwgraph.
+/// Capturing an `Output` records the sink's monitor. Playing to a `VirtualMicrophoneInput` creates
+/// a virtual source that applications can select.
 #[derive(Clone)]
 pub struct PipeWireAudioDevice {
     name: String,
-    #[allow(dead_code)]
     device_type: AudioDeviceType,
+    /// `node.name` to connect to, or `None` for the session manager's default.
+    target: Option<String>,
 }
 
 impl PipeWireAudioDevice {
     /// Creates a new PipeWire audio device wrapper.
-    ///
-    /// The device ID is stored for reference, but actual device routing is handled
-    /// by PipeWire's session manager. Streams connect to the default device and
-    /// users can reroute via external tools.
     pub fn new(id: alvr_session::AudioDeviceId, device_type: AudioDeviceType) -> StrResult<Self> {
-        let name = match id {
-            alvr_session::AudioDeviceId::Default => "Default".to_string(),
-            alvr_session::AudioDeviceId::Name(name) => name,
-            alvr_session::AudioDeviceId::Index(idx) => format!("Device {idx}"),
+        let (name, target) = match id {
+            alvr_session::AudioDeviceId::Default => ("Default".to_string(), None),
+            alvr_session::AudioDeviceId::Name(name) => (name.clone(), Some(name)),
+            alvr_session::AudioDeviceId::Index(idx) => {
+                warn!(
+                    "PipeWire backend does not support device selection by index ({idx}), \
+                     using default device"
+                );
+                (format!("Device {idx}"), None)
+            }
         };
 
-        Ok(Self { name, device_type })
+        Ok(Self {
+            name,
+            device_type,
+            target,
+        })
     }
 
     /// Returns the device name.
@@ -133,6 +156,84 @@ pub fn get_sample_rate(_device: &PipeWireAudioDevice) -> StrResult<u32> {
     Ok(48000)
 }
 
+fn audio_position(channels: usize) -> Option<&'static str> {
+    match channels {
+        1 => Some("[ MONO ]"),
+        2 => Some("[ FL FR ]"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct MicLinkState {
+    /// Not found by name, as other nodes can have the same one.
+    vmic_id: Option<u32>,
+    /// Input ports, as (node, port, channel): of all nodes until `vmic_id` is known.
+    vmic_in_ports: Vec<(u32, u32, String)>,
+    stream_out_ports: Vec<(u32, String)>,
+    links: Vec<(ProxyListener, PwLink)>,
+}
+
+/// Pairs each output port with a free input port: of the same channel, else the first one left.
+fn pair_ports(out_ports: &[(u32, String)], in_ports: &[(u32, u32, String)]) -> Vec<(u32, u32)> {
+    let mut in_ports = in_ports.iter().collect::<VecDeque<_>>();
+    let pairs = out_ports.iter().map_while(|(out_port, channel)| {
+        let same = in_ports.iter().position(|(.., c)| c == channel);
+        let (_, in_port, _) = in_ports.remove(same.unwrap_or(0))?;
+        Some((*out_port, *in_port))
+    });
+    pairs.collect()
+}
+
+fn try_link_mic_feed(
+    state: &mut MicLinkState,
+    core: &CoreRc,
+    stream_node: u32,
+    channels: usize,
+    fail: &(impl Fn(String) + Clone + 'static),
+) {
+    let Some(vmic_id) = state.vmic_id else {
+        return;
+    };
+    let (out_ports, in_ports) = (&state.stream_out_ports, &state.vmic_in_ports);
+    if out_ports.len() < channels || in_ports.len() < channels {
+        return;
+    }
+
+    for (out_port, in_port) in pair_ports(out_ports, in_ports) {
+        let link_props = pw::properties::properties! {
+            "link.output.node" => stream_node.to_string(),
+            "link.output.port" => out_port.to_string(),
+            "link.input.node" => vmic_id.to_string(),
+            "link.input.port" => in_port.to_string(),
+        };
+        match core.create_object::<PwLink>("link-factory", &link_props) {
+            Ok(link) => {
+                debug!("Virtual mic: linked port {out_port} -> {in_port}");
+                let listener = watch_proxy(link.upcast_ref(), "Virtual microphone link", fail);
+                state.links.push((listener.register(), link));
+            }
+            Err(e) => {
+                fail(format!("Failed to link the virtual microphone: {e}"));
+                return;
+            }
+        }
+    }
+}
+
+/// Losing the object is a failure: the stream stays connected, but nothing hears it.
+fn watch_proxy<'a>(
+    proxy: &'a Proxy,
+    what: &'static str,
+    fail: &(impl Fn(String) + Clone + 'static),
+) -> ProxyListenerLocalBuilder<'a> {
+    let (removed, error) = (fail.clone(), fail.clone());
+    proxy
+        .add_listener_local()
+        .removed(move || removed(format!("{what} was removed")))
+        .error(move |_seq, res, message| error(format!("{what} failed: {message} ({res})")))
+}
+
 /// Build an audio format POD for PipeWire stream negotiation.
 ///
 /// Creates a serialized POD object containing audio format parameters
@@ -147,6 +248,17 @@ fn build_audio_format_pod(
     audio_info.set_format(format);
     audio_info.set_rate(sample_rate);
     audio_info.set_channels(channels);
+
+    let mut position = [0u32; SPA_AUDIO_MAX_CHANNELS as usize];
+    match channels {
+        1 => position[0] = SPA_AUDIO_CHANNEL_MONO,
+        2 => {
+            position[0] = SPA_AUDIO_CHANNEL_FL;
+            position[1] = SPA_AUDIO_CHANNEL_FR;
+        }
+        _ => (),
+    }
+    audio_info.set_position(position);
 
     let properties: Vec<Property> = audio_info.into();
     let object = Object {
@@ -164,15 +276,21 @@ fn build_audio_format_pod(
 
 /// Record audio using PipeWire.
 ///
-/// Captures audio from the default input device and sends it through the provided sender. PipeWire
-/// converts the sample rate.
+/// Captures what an output device plays, or what an input device records. PipeWire converts the
+/// sample rate. Muting is not supported yet.
 pub async fn record_audio_loop(
-    _device: PipeWireAudioDevice,
+    device: PipeWireAudioDevice,
     channels_count: u16,
     sample_rate: u32,
     _mute: bool,
     sender: &mut StreamSender<()>,
 ) -> StrResult {
+    // The server's game audio is what the output device plays, not a microphone.
+    let capture_sink = device.device_type.is_output();
+    // "-1" means the default sink, also after it changes. Not left out, as EasyEffects moves
+    // captures without a target to its microphone.
+    let target = device.target.or(capture_sink.then(|| "-1".into()));
+
     let (data_tx, mut data_rx) = tmpsc::unbounded_channel::<StrResult<SenderBuffer<()>>>();
     let (shutdown_tx, shutdown_rx) = pw::channel::channel::<Shutdown>();
     let (recycle_tx, recycle_rx) = smpsc::sync_channel::<SenderBuffer<()>>(MAX_RECYCLED_BUFFERS);
@@ -181,6 +299,8 @@ pub async fn record_audio_loop(
         if let Err(e) = run_capture_loop(
             channels_count,
             sample_rate,
+            capture_sink,
+            target,
             data_tx.clone(),
             recycle_rx,
             shutdown_rx,
@@ -207,6 +327,8 @@ pub async fn record_audio_loop(
 fn run_capture_loop(
     channels_count: u16,
     sample_rate: u32,
+    capture_sink: bool,
+    target: Option<String>,
     data_tx: tmpsc::UnboundedSender<StrResult<SenderBuffer<()>>>,
     recycle_rx: smpsc::Receiver<SenderBuffer<()>>,
     shutdown_rx: pw::channel::Receiver<Shutdown>,
@@ -214,13 +336,20 @@ fn run_capture_loop(
     let (mainloop, _context, core) = connect_to_pipewire()?;
 
     // Stream properties for session manager routing and identification
-    let props = pw::properties::properties! {
+    let mut props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
-        *pw::keys::MEDIA_ROLE => "Communication",
+        *pw::keys::MEDIA_ROLE => if capture_sink { "Game" } else { "Communication" },
         *pw::keys::NODE_NAME => "ALXR Audio Capture",
         *pw::keys::APP_NAME => "ALXR",
     };
+    if capture_sink {
+        props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+    }
+    if let Some(target) = &target {
+        // If the target does not exist, the session manager uses the default device.
+        props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+    }
 
     let stream = StreamRc::new(core, "alxr-audio-capture", props)
         .map_err(|e| format!("Failed to create PipeWire stream: {e}"))?;
@@ -290,6 +419,24 @@ fn run_capture_loop(
         .connect(Direction::Input, None, flags, &mut [pod])
         .map_err(|e| format!("Failed to connect PipeWire capture stream: {e}"))?;
 
+    // Only a warning, as the sound still starts once PipeWire answers.
+    let timer = mainloop.loop_().add_timer({
+        let stream = stream.clone();
+        move |_| {
+            let state = stream.state();
+            if state != StreamState::Streaming {
+                warn!(
+                    "No sound from PipeWire yet ({state:?}): it does not answer, or there is no \
+                    device to capture"
+                );
+            }
+        }
+    });
+    timer
+        .update_timer(Some(CAPTURE_START_TIMEOUT), None)
+        .into_result()
+        .map_err(|e| format!("Failed to start PipeWire timer: {e}"))?;
+
     info!("PipeWire capture stream connected");
     mainloop.run();
     info!("PipeWire capture loop exited");
@@ -310,10 +457,8 @@ fn stream_failure(new_state: &StreamState) -> Option<String> {
 }
 
 /// Play audio using PipeWire.
-///
-/// Receives audio samples and plays them through the default output device.
 pub async fn play_audio_loop(
-    _device: PipeWireAudioDevice,
+    device: PipeWireAudioDevice,
     channels_count: u16,
     sample_rate: u32,
     config: AudioConfig,
@@ -336,6 +481,7 @@ pub async fn play_audio_loop(
             channels,
             sample_rate,
             batch_frames_count,
+            device,
             sample_buffer_clone,
             failure_tx.clone(),
             shutdown_rx,
@@ -374,10 +520,16 @@ fn run_playback_loop(
     channels: usize,
     sample_rate: u32,
     batch_frames_count: usize,
+    device: PipeWireAudioDevice,
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
     failure_tx: tmpsc::UnboundedSender<String>,
     shutdown_rx: pw::channel::Receiver<Shutdown>,
 ) -> StrResult {
+    let virtual_mic = matches!(
+        device.device_type,
+        AudioDeviceType::VirtualMicrophoneInput | AudioDeviceType::VirtualMicrophoneOutput { .. }
+    );
+
     let (mainloop, _context, core) = connect_to_pipewire()?;
 
     let fail = {
@@ -388,17 +540,110 @@ fn run_playback_loop(
         }
     };
 
-    // Stream properties for session manager routing and identification
-    let props = pw::properties::properties! {
-        *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CATEGORY => "Playback",
-        *pw::keys::MEDIA_ROLE => "Game",
-        *pw::keys::NODE_NAME => "ALXR Audio Playback",
-        *pw::keys::APP_NAME => "ALXR",
+    // The node lives in the PipeWire daemon: in this process, "Audio/Source/Virtual" streams crash
+    // PipeWire 1.6.8, and SteamVR with it. It is destroyed when this connection closes.
+    let vmic_node: Option<PwNode> = if virtual_mic {
+        let mut vmic_props = pw::properties::properties! {
+            "factory.name" => "support.null-audio-sink",
+            *pw::keys::NODE_NAME => VIRTUAL_MIC_NODE_NAME,
+            *pw::keys::NODE_DESCRIPTION => VIRTUAL_MIC_DESCRIPTION,
+            *pw::keys::MEDIA_CLASS => "Audio/Source/Virtual",
+            *pw::keys::NODE_VIRTUAL => "true",
+            // Above most sinks (about 1000), whose monitor is the default source of WirePlumber
+            // before 0.5.14 if there is no microphone, and below ALSA and Bluetooth microphones
+            // (above 1500). Sources without a priority, such as network ones, count as 0.
+            *pw::keys::PRIORITY_SESSION => "1500",
+        };
+        if let Some(position) = audio_position(channels) {
+            vmic_props.insert("audio.position", position);
+        }
+        let node = core
+            .create_object::<PwNode>("adapter", &vmic_props)
+            .map_err(|e| format!("Failed to create virtual microphone node: {e}"))?;
+        Some(node)
+    } else {
+        None
     };
 
-    let stream = StreamRc::new(core, "alxr-audio-playback", props)
+    // Stream properties for session manager routing and identification
+    let mut props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::MEDIA_ROLE => if virtual_mic { "Communication" } else { "Game" },
+        *pw::keys::NODE_NAME => if virtual_mic { "ALXR Mic Feed" } else { "ALXR Audio Playback" },
+        *pw::keys::APP_NAME => "ALXR",
+    };
+    if !virtual_mic && let Some(target) = &device.target {
+        props.insert(*pw::keys::TARGET_OBJECT, target.as_str());
+    }
+
+    let stream = StreamRc::new(core.clone(), "alxr-audio-playback", props)
         .map_err(|e| format!("Failed to create PipeWire stream: {e}"))?;
+
+    // The session manager does not connect playback streams to sources, so link the ports here.
+    let _mic_link_listeners = if let Some(node) = &vmic_node {
+        let registry = core
+            .get_registry_rc()
+            .map_err(|e| format!("Failed to get PipeWire registry: {e}"))?;
+        let state = Rc::new(RefCell::new(MicLinkState::default()));
+        let try_link = {
+            let core = core.clone();
+            let stream = stream.clone();
+            let fail = fail.clone();
+            move |state: &mut MicLinkState| {
+                try_link_mic_feed(state, &core, stream.node_id(), channels, &fail);
+            }
+        };
+        let node_listener = watch_proxy(node.upcast_ref(), "Virtual microphone", &fail)
+            .bound({
+                let state = Rc::clone(&state);
+                let try_link = try_link.clone();
+                move |id| {
+                    let mut state = state.borrow_mut();
+                    state.vmic_id = Some(id);
+                    state.vmic_in_ports.retain(|(node, ..)| *node == id);
+                    try_link(&mut state);
+                }
+            })
+            .register();
+        let registry_listener = registry
+            .add_listener_local()
+            .global({
+                let stream = stream.clone();
+                move |global| {
+                    let Some(props) = global.props else {
+                        return;
+                    };
+                    let mut state = state.borrow_mut();
+                    if global.type_ != ObjectType::Port || !state.links.is_empty() {
+                        return;
+                    }
+                    let Some(node_id) = props.get("node.id").and_then(|v| v.parse::<u32>().ok())
+                    else {
+                        return;
+                    };
+                    let channel = props.get("audio.channel").unwrap_or("UNK");
+                    match props.get("port.direction") {
+                        Some("in") if state.vmic_id.is_none_or(|id| id == node_id) => {
+                            state
+                                .vmic_in_ports
+                                .push((node_id, global.id, channel.to_string()));
+                        }
+                        Some("out") if node_id == stream.node_id() => {
+                            state
+                                .stream_out_ports
+                                .push((global.id, channel.to_string()));
+                        }
+                        _ => return,
+                    }
+                    try_link(&mut state);
+                }
+            })
+            .register();
+        Some((node_listener, registry_listener, registry))
+    } else {
+        None
+    };
 
     // Attach shutdown receiver to quit main loop when signaled
     let _shutdown = shutdown_rx.attach(mainloop.loop_(), {
@@ -474,10 +719,14 @@ fn run_playback_loop(
     )?;
     let pod = Pod::from_bytes(&pod_buffer[..pod_size]).ok_or("Failed to create Pod from bytes")?;
 
-    // AUTOCONNECT: Let session manager route to default device
+    // AUTOCONNECT: Let session manager route to default device. Not for the virtual mic feed, which
+    //   is linked manually.
     // MAP_BUFFERS: Map buffer memory for direct access
     // RT_PROCESS: Enable real-time processing in the audio thread
-    let flags = StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS;
+    let mut flags = StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS;
+    if !virtual_mic {
+        flags |= StreamFlags::AUTOCONNECT;
+    }
     stream
         .connect(Direction::Output, None, flags, &mut [pod])
         .map_err(|e| format!("Failed to connect PipeWire playback stream: {e}"))?;
@@ -489,4 +738,27 @@ fn run_playback_loop(
     // Before the listener is dropped, as in `run_capture_loop`.
     stream.disconnect().ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_port_is_linked_to_one_of_its_own() {
+        let pairs = |out_channels: &[&str], in_channels: &[&str]| {
+            let out_ports = (0..).zip(out_channels.iter().map(|c| c.to_string()));
+            let in_ports = (10..).zip(in_channels.iter().map(|c| c.to_string()));
+            let in_ports = in_ports.map(|(port, channel)| (99, port, channel));
+            pair_ports(
+                &out_ports.collect::<Vec<_>>(),
+                &in_ports.collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(pairs(&["FL", "FR"], &["FR", "FL"]), [(0, 11), (1, 10)]);
+        assert_eq!(pairs(&["MONO"], &["UNK"]), [(0, 10)]);
+        let unknown = ["UNK"; 3];
+        assert_eq!(pairs(&unknown, &unknown), [(0, 10), (1, 11), (2, 12)]);
+        assert_eq!(pairs(&unknown, &["UNK"]), [(0, 10)]);
+    }
 }
