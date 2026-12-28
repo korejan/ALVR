@@ -852,7 +852,6 @@ pub async fn connection_lifecycle_loop(
                     let message =
                         format!("Connection error:\n{}\nCheck the PC for more details", e);
                     error!("{}", message);
-                    println!("{}", message);
                     // set_loading_message(
                     //     &*java_vm,
                     //     &*activity_ref,

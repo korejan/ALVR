@@ -14,6 +14,7 @@ no-decoder =  ["alxr-common/no-decoder"] # disables building platform decoders &
 
 [dependencies]
 alxr-common = { path = "../alxr-common" }
+env_logger = { version = "0.11", default-features = false }
 semver = "1"
 
 # for building linux AppImages with cargo-appimage: https://crates.io/crates/cargo-appimage

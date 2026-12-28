@@ -38,6 +38,8 @@ const DEFAULT_GRAPHICS_API: ALXRGraphicsApi = ALXRGraphicsApi::Auto;
 
 #[cfg(not(target_os = "android"))]
 fn main() {
+    // Only warnings and errors by default: the client prints its own status messages.
+    env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn"));
     println!("{:?}", *APP_CONFIG);
     let selected_api = APP_CONFIG.graphics_api.unwrap_or(DEFAULT_GRAPHICS_API);
     let selected_decoder = APP_CONFIG.decoder_type.unwrap_or(DEFAULT_DECODER_TYPE);

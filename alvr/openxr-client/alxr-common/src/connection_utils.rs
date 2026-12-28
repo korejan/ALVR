@@ -63,7 +63,6 @@ pub async fn announce_client_loop(
                         )
                     {
                         warn!("received packet {:?}", &handshake_packet);
-                        println!("received packet {:?}", &handshake_packet);
                         break Ok(ConnectionError::ServerMessage(handshake_packet));
                     }
                 }
@@ -73,8 +72,7 @@ pub async fn announce_client_loop(
         tokio::select! {
             res = receive_response_loop => break res,
             _ = time::sleep(CLIENT_HANDSHAKE_RESEND_INTERVAL) => {
-                warn!("Server not found, resending handhake packet");
-                println!("Server not found, resending handhake packet");
+                warn!("Server not found, resending handshake packet");
             }
         }
     }
