@@ -92,6 +92,7 @@ async fn client_discovery(auto_trust_clients: bool) -> StrResult<ClientId> {
 struct ConnectionInfo {
     client_ip: IpAddr,
     client_on_same_host: bool,
+    game_audio_sample_rate: u32,
     client_microphone_sample_rate: u32,
     version: Option<Version>,
     control_sender: ControlSocketSender<ServerControlPacket>,
@@ -529,6 +530,7 @@ async fn client_handshake(
     Ok(ConnectionInfo {
         client_ip,
         client_on_same_host,
+        game_audio_sample_rate,
         client_microphone_sample_rate: headset_info.microphone_sample_rate,
         version,
         control_sender,
@@ -641,6 +643,7 @@ async fn connection_pipeline() -> StrResult {
     let ConnectionInfo {
         client_ip,
         client_on_same_host,
+        game_audio_sample_rate,
         client_microphone_sample_rate,
         version: _,
         control_sender,
@@ -707,7 +710,7 @@ async fn connection_pipeline() -> StrResult {
             desc.device_id,
             AudioDeviceType::Output,
         )?;
-        let sender = stream_socket.request_stream(AUDIO).await?;
+        let mut sender = stream_socket.request_stream(AUDIO).await?;
         let mute_when_streaming = desc.mute_when_streaming;
 
         #[cfg(windows)]
@@ -742,9 +745,15 @@ async fn connection_pipeline() -> StrResult {
                 }
             };
 
-            alvr_audio::record_audio_loop(device, 2, mute_when_streaming, sender).await?;
-
-            Ok(())
+            // Fails if the default device's sample rate changed: the next connection tells it.
+            alvr_audio::record_audio_loop(
+                device,
+                2,
+                game_audio_sample_rate,
+                mute_when_streaming,
+                &mut sender,
+            )
+            .await
         })
     } else {
         Box::pin(future::pending())
@@ -756,7 +765,7 @@ async fn connection_pipeline() -> StrResult {
             desc.input_device_id,
             AudioDeviceType::VirtualMicrophoneInput,
         )?;
-        let receiver = stream_socket.subscribe_to_stream(AUDIO).await?;
+        let mut receiver = stream_socket.subscribe_to_stream(AUDIO).await?;
 
         #[cfg(windows)]
         let microphone_device_id = {
@@ -808,7 +817,7 @@ async fn connection_pipeline() -> StrResult {
                 }
             };
 
-            alvr_audio::play_audio_loop(input_device, 1, sample_rate, config, receiver).await
+            alvr_audio::play_audio_loop(input_device, 1, sample_rate, config, &mut receiver).await
         })
     } else {
         Box::pin(future::pending())

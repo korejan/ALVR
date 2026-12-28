@@ -143,7 +143,7 @@ mod android {
     pub async fn play_audio_loop(
         sample_rate: u32,
         config: AudioConfig,
-        receiver: StreamReceiver<()>,
+        mut receiver: StreamReceiver<()>,
     ) -> StrResult {
         let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
         let average_buffer_frames_count =
@@ -186,8 +186,10 @@ mod android {
             }
         });
 
+        let (_failure_sender, mut failure_receiver) = tmpsc::unbounded_channel();
         alvr_audio::receive_samples_loop(
-            receiver,
+            &mut receiver,
+            &mut failure_receiver,
             sample_buffer,
             2,
             batch_frames_count,
@@ -230,23 +232,24 @@ mod non_android {
     }
 
     #[inline(always)]
-    pub async fn record_audio_loop(sender: StreamSender<()>) -> StrResult {
+    pub async fn record_audio_loop(mut sender: StreamSender<()>) -> StrResult {
         let device = get_input_audio_device()?;
-        alvr_audio::record_audio_loop(device, 1, false, sender).await
+        let sample_rate = alvr_audio::get_sample_rate(&device)?;
+        alvr_audio::record_audio_loop(device, 1, sample_rate, false, &mut sender).await
     }
 
     #[inline(always)]
     pub async fn play_audio_loop(
         sample_rate: u32,
         config: AudioConfig,
-        receiver: StreamReceiver<()>,
+        mut receiver: StreamReceiver<()>,
     ) -> StrResult {
         let device = AudioDevice::new(
             get_audio_backend(),
             AudioDeviceId::Default,
             AudioDeviceType::Output,
         )?;
-        alvr_audio::play_audio_loop(device, 2, sample_rate, config, receiver).await
+        alvr_audio::play_audio_loop(device, 2, sample_rate, config, &mut receiver).await
     }
 }
 #[cfg(not(target_os = "android"))]

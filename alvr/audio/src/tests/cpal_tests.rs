@@ -379,3 +379,12 @@ fn native_capture_reuses_sender_buffer_without_stale_samples() {
         vec![16384; 8192],
     );
 }
+
+#[test]
+fn the_reason_of_a_failure_is_in_its_message() {
+    let reason = cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "it is unplugged");
+    assert_eq!(
+        with_sources(rodio::DeviceSinkError::BuildError(reason)),
+        "Error opening the stream with the OS: it is unplugged"
+    );
+}

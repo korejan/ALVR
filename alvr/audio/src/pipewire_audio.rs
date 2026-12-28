@@ -9,15 +9,13 @@
 //! Both capture and playback spawn a dedicated thread running a PipeWire main loop.
 //! Communication between the async runtime and PipeWire threads uses:
 //! - `pw::channel` for shutdown signaling (async -> PipeWire)
-//! - `tokio::sync::mpsc` for audio data (PipeWire -> async, capture only)
+//! - `tokio::sync::mpsc` for audio data (capture only) and stream failures (PipeWire -> async)
 //! - `Arc<Mutex<VecDeque<f32>>>` for shared sample buffer (playback only)
 
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     io::Cursor,
     mem,
-    rc::Rc,
     sync::{Arc, mpsc as smpsc},
     thread,
 };
@@ -29,6 +27,7 @@ use parking_lot::Mutex;
 use pipewire::{
     self as pw,
     context::ContextRc,
+    core::CoreRc,
     main_loop::MainLoopRc,
     spa::{
         param::audio::{AudioFormat, AudioInfoRaw},
@@ -42,7 +41,7 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::{
     AudioDeviceType, AudioDevicesList, MAX_RECYCLED_BUFFERS, get_next_frame_batch,
-    receive_samples_loop,
+    receive_samples_loop, send_recorded_samples_loop, wait_for_thread_end,
 };
 
 /// Zero-sized shutdown signal sent to PipeWire threads.
@@ -51,14 +50,12 @@ struct Shutdown;
 /// RAII guard that sends a shutdown signal on drop.
 ///
 /// This ensures the PipeWire thread exits cleanly even if the async task
-/// is cancelled or panics. The `Option` allows taking ownership in `Drop`.
-struct ShutdownSender(Option<pw::channel::Sender<Shutdown>>);
+/// is cancelled or panics.
+struct ShutdownSender(pw::channel::Sender<Shutdown>);
 
 impl Drop for ShutdownSender {
     fn drop(&mut self) {
-        if let Some(tx) = self.0.take() {
-            let _ = tx.send(Shutdown);
-        }
+        let _ = self.0.send(Shutdown);
     }
 }
 
@@ -112,6 +109,20 @@ pub fn get_devices_list() -> StrResult<AudioDevicesList> {
     })
 }
 
+fn connect_to_pipewire() -> StrResult<(MainLoopRc, ContextRc, CoreRc)> {
+    pw::init();
+
+    let mainloop =
+        MainLoopRc::new(None).map_err(|e| format!("Failed to create PipeWire main loop: {e}"))?;
+    let context = ContextRc::new(&mainloop, None)
+        .map_err(|e| format!("Failed to create PipeWire context: {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("Failed to connect to PipeWire: {e}"))?;
+
+    Ok((mainloop, context, core))
+}
+
 /// Returns the sample rate for the given device.
 ///
 /// Returns 48000 Hz as the default, which is widely supported and matches
@@ -152,44 +163,40 @@ fn build_audio_format_pod(
 
 /// Record audio using PipeWire.
 ///
-/// Captures audio from the default input device and sends it through the provided sender.
+/// Captures audio from the default input device and sends it through the provided sender. PipeWire
+/// converts the sample rate.
 pub async fn record_audio_loop(
-    device: PipeWireAudioDevice,
+    _device: PipeWireAudioDevice,
     channels_count: u16,
+    sample_rate: u32,
     _mute: bool,
-    mut sender: StreamSender<()>,
+    sender: &mut StreamSender<()>,
 ) -> StrResult {
-    let sample_rate = get_sample_rate(&device)?;
-
     let (data_tx, mut data_rx) = tmpsc::unbounded_channel::<StrResult<SenderBuffer<()>>>();
     let (shutdown_tx, shutdown_rx) = pw::channel::channel::<Shutdown>();
     let (recycle_tx, recycle_rx) = smpsc::sync_channel::<SenderBuffer<()>>(MAX_RECYCLED_BUFFERS);
 
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
         if let Err(e) = run_capture_loop(
             channels_count,
             sample_rate,
-            data_tx,
+            data_tx.clone(),
             recycle_rx,
             shutdown_rx,
         ) {
-            error!("PipeWire capture error: {e}");
+            data_tx.send(fmt_e!("PipeWire capture error: {e}")).ok();
         }
     });
 
     // Guard ensures shutdown is sent even if this async task is cancelled
-    let shutdown_tx = ShutdownSender(Some(shutdown_tx));
+    let shutdown_tx = ShutdownSender(shutdown_tx);
 
-    // Receive pre-filled buffers from callback, send over network, recycle
-    while let Some(result) = data_rx.recv().await {
-        let mut buffer = result?;
-        sender.send_buffer_ref(&mut buffer).await.ok();
-        recycle_tx.try_send(buffer).ok(); // One too many is freed here.
-    }
+    let result = send_recorded_samples_loop(&mut data_rx, recycle_tx, sender).await;
 
     drop(shutdown_tx);
-    handle.join().ok();
-    Ok(())
+    wait_for_thread_end(&mut data_rx).await;
+
+    result
 }
 
 /// Runs the PipeWire capture loop on a dedicated thread.
@@ -203,16 +210,7 @@ fn run_capture_loop(
     recycle_rx: smpsc::Receiver<SenderBuffer<()>>,
     shutdown_rx: pw::channel::Receiver<Shutdown>,
 ) -> StrResult {
-    // Initialize PipeWire library for this thread
-    pw::init();
-
-    let mainloop =
-        MainLoopRc::new(None).map_err(|e| format!("Failed to create PipeWire main loop: {e}"))?;
-    let context = ContextRc::new(&mainloop, None)
-        .map_err(|e| format!("Failed to create PipeWire context: {e}"))?;
-    let core = context
-        .connect_rc(None)
-        .map_err(|e| format!("Failed to connect to PipeWire: {e}"))?;
+    let (mainloop, _context, core) = connect_to_pipewire()?;
 
     // Stream properties for session manager routing and identification
     let props = pw::properties::properties! {
@@ -232,50 +230,42 @@ fn run_capture_loop(
         move |_| mainloop.quit()
     });
 
-    let data_tx = Rc::new(data_tx);
-    let recycle_rx = Rc::new(recycle_rx);
-
     let _listener = stream
         .add_local_listener::<()>()
         .state_changed({
             let mainloop = mainloop.clone();
+            let data_tx = data_tx.clone();
             move |_, _, old, new| {
                 debug!("PipeWire capture: {old:?} -> {new:?}");
-                if matches!(new, StreamState::Error(_)) {
-                    error!("PipeWire capture stream entered error state");
+                if let Some(failure) = stream_failure(&new) {
+                    data_tx.send(Err(failure)).ok();
                     mainloop.quit();
                 }
             }
         })
-        .process({
-            let data_tx = Rc::clone(&data_tx);
-            let recycle_rx = Rc::clone(&recycle_rx);
-            move |stream, _| {
-                let Some(mut pw_buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let datas = pw_buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
+        .process(move |stream, _| {
+            let Some(mut pw_buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = pw_buffer.datas_mut().first_mut() else {
+                return;
+            };
 
-                // Read chunk metadata before accessing mutable data
-                let data = &mut datas[0];
-                let size = data.chunk().size() as usize;
-                let offset = data.chunk().offset() as usize;
+            let size = data.chunk().size() as usize;
+            let offset = data.chunk().offset() as usize;
 
-                if let Some(audio_data) = data.data() {
-                    if size > 0 && offset + size <= audio_data.len() {
-                        let mut buffer = recycle_rx
-                            .try_recv()
-                            .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, size).unwrap());
-                        // encode() clears buffer and returns lock to payload portion
-                        let mut samples = buffer.encode(&()).unwrap();
-                        samples.extend_from_slice(&audio_data[offset..offset + size]);
-                        drop(samples); // Release lock before sending
-                        let _ = data_tx.send(Ok(buffer));
-                    }
-                }
+            if let Some(audio_data) = data.data()
+                && size > 0
+                && offset + size <= audio_data.len()
+            {
+                let mut buffer = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| SenderBuffer::<()>::new(AUDIO, size).unwrap());
+                buffer
+                    .encode(&())
+                    .unwrap()
+                    .extend_from_slice(&audio_data[offset..offset + size]);
+                let _ = data_tx.send(Ok(buffer));
             }
         })
         .register()
@@ -303,8 +293,19 @@ fn run_capture_loop(
     mainloop.run();
     info!("PipeWire capture loop exited");
 
+    // Before the listener is dropped: only newer versions of PipeWire then wait for its process
+    // callback, which runs on another thread.
     stream.disconnect().ok();
     Ok(())
+}
+
+/// Why the stream cannot go on in this state, if so. Being unconnected at first is no change.
+fn stream_failure(new_state: &StreamState) -> Option<String> {
+    match new_state {
+        StreamState::Error(e) => Some(format!("PipeWire stream error: {e}")),
+        StreamState::Unconnected => Some("Connection to PipeWire lost".into()),
+        _ => None,
+    }
 }
 
 /// Play audio using PipeWire.
@@ -315,7 +316,7 @@ pub async fn play_audio_loop(
     channels_count: u16,
     sample_rate: u32,
     config: AudioConfig,
-    receiver: StreamReceiver<()>,
+    receiver: &mut StreamReceiver<()>,
 ) -> StrResult {
     let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
     let average_buffer_frames_count =
@@ -327,24 +328,29 @@ pub async fn play_audio_loop(
     let channels = channels_count as usize;
 
     let (shutdown_tx, shutdown_rx) = pw::channel::channel::<Shutdown>();
+    let (failure_tx, mut failure_rx) = tmpsc::unbounded_channel();
 
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
         if let Err(e) = run_playback_loop(
             channels,
             sample_rate,
             batch_frames_count,
             sample_buffer_clone,
+            failure_tx.clone(),
             shutdown_rx,
         ) {
-            error!("PipeWire playback error: {e}");
+            failure_tx
+                .send(format!("PipeWire playback error: {e}"))
+                .ok();
         }
     });
 
     // Guard ensures shutdown is sent even if this async task is cancelled
-    let shutdown_tx = ShutdownSender(Some(shutdown_tx));
+    let shutdown_tx = ShutdownSender(shutdown_tx);
 
     let result = receive_samples_loop(
         receiver,
+        &mut failure_rx,
         sample_buffer,
         channels_count as _,
         batch_frames_count,
@@ -353,7 +359,7 @@ pub async fn play_audio_loop(
     .await;
 
     drop(shutdown_tx);
-    handle.join().ok();
+    wait_for_thread_end(&mut failure_rx).await;
 
     result
 }
@@ -368,18 +374,18 @@ fn run_playback_loop(
     sample_rate: u32,
     batch_frames_count: usize,
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
+    failure_tx: tmpsc::UnboundedSender<String>,
     shutdown_rx: pw::channel::Receiver<Shutdown>,
 ) -> StrResult {
-    // Initialize PipeWire library for this thread
-    pw::init();
+    let (mainloop, _context, core) = connect_to_pipewire()?;
 
-    let mainloop =
-        MainLoopRc::new(None).map_err(|e| format!("Failed to create PipeWire main loop: {e}"))?;
-    let context = ContextRc::new(&mainloop, None)
-        .map_err(|e| format!("Failed to create PipeWire context: {e}"))?;
-    let core = context
-        .connect_rc(None)
-        .map_err(|e| format!("Failed to connect to PipeWire: {e}"))?;
+    let fail = {
+        let mainloop = mainloop.clone();
+        move |failure: String| {
+            failure_tx.send(failure).ok();
+            mainloop.quit();
+        }
+    };
 
     // Stream properties for session manager routing and identification
     let props = pw::properties::properties! {
@@ -399,84 +405,60 @@ fn run_playback_loop(
         move |_| mainloop.quit()
     });
 
-    // Use Rc to share Arc with the callback
-    let sample_buffer_rc = Rc::new(sample_buffer);
     // Pre-allocate temp buffer with expected capacity to avoid reallocations in RT callback
     let initial_capacity = batch_frames_count * channels;
-    let temp_buffer = Rc::new(RefCell::new(Vec::<f32>::with_capacity(initial_capacity)));
+    let mut temp = Vec::<f32>::with_capacity(initial_capacity);
     let bytes_per_sample = mem::size_of::<f32>();
     let bytes_per_frame = channels * bytes_per_sample;
 
     let _listener = stream
         .add_local_listener::<()>()
-        .state_changed({
-            let mainloop = mainloop.clone();
-            move |_, _, old, new| {
-                debug!("PipeWire playback: {old:?} -> {new:?}");
-                if matches!(new, StreamState::Error(_)) {
-                    error!("PipeWire playback stream entered error state");
-                    mainloop.quit();
-                }
+        .state_changed(move |_, _, old, new| {
+            debug!("PipeWire playback: {old:?} -> {new:?}");
+            if let Some(failure) = stream_failure(&new) {
+                fail(failure);
             }
         })
-        .process({
-            let sample_buffer = Rc::clone(&sample_buffer_rc);
-            let temp_buffer = Rc::clone(&temp_buffer);
-            move |stream, _| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
+        .process(move |stream, _| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
 
-                let data = &mut datas[0];
+            let Some(audio_data) = data.data() else {
+                return;
+            };
 
-                // For output streams, we write to the data buffer
-                let Some(audio_data) = data.data() else {
-                    return;
-                };
-
-                // Calculate how many frames we can write
-                let max_frames = audio_data.len() / bytes_per_frame;
-                if max_frames == 0 {
-                    return;
-                }
-
-                // Request frames from our sample buffer (use batch size or max available)
-                let frames_to_write = batch_frames_count.min(max_frames);
-
-                // Get frames from our sample buffer
-                let mut temp = temp_buffer.borrow_mut();
-                get_next_frame_batch(
-                    &mut *sample_buffer.lock(),
-                    channels,
-                    frames_to_write,
-                    &mut temp,
-                );
-
-                // Write f32 samples directly to the buffer as bytes
-                let samples_to_write = temp.len();
-                let bytes_to_write = samples_to_write * bytes_per_sample;
-
-                // SAFETY: temp is a Vec<f32> with valid alignment. We reinterpret the
-                // underlying memory as bytes for a memcpy. The bytes_to_write is correctly
-                // calculated as samples_to_write * size_of::<f32>().
-                let sample_bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(temp.as_ptr() as *const u8, bytes_to_write)
-                };
-
-                // Copy to output buffer
-                let copy_len = bytes_to_write.min(audio_data.len());
-                audio_data[..copy_len].copy_from_slice(&sample_bytes[..copy_len]);
-
-                // Update chunk to indicate how much data we wrote
-                let chunk = data.chunk_mut();
-                *chunk.size_mut() = copy_len as u32;
-                *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = bytes_per_frame as i32;
+            let max_frames = audio_data.len() / bytes_per_frame;
+            if max_frames == 0 {
+                return;
             }
+
+            let frames_to_write = batch_frames_count.min(max_frames);
+
+            get_next_frame_batch(
+                &mut sample_buffer.lock(),
+                channels,
+                frames_to_write,
+                &mut temp,
+            );
+
+            let bytes_to_write = mem::size_of_val(temp.as_slice());
+
+            // SAFETY: temp is a Vec<f32> with valid alignment, read as bytes. The size is that of
+            // its contents.
+            let sample_bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(temp.as_ptr() as *const u8, bytes_to_write) };
+
+            let copy_len = bytes_to_write.min(audio_data.len());
+            audio_data[..copy_len].copy_from_slice(&sample_bytes[..copy_len]);
+
+            let chunk = data.chunk_mut();
+            *chunk.size_mut() = copy_len as u32;
+            *chunk.offset_mut() = 0;
+            *chunk.stride_mut() = bytes_per_frame as i32;
         })
         .register()
         .map_err(|e| format!("Failed to register stream listener: {e}"))?;
@@ -503,6 +485,7 @@ fn run_playback_loop(
     mainloop.run();
     info!("PipeWire playback loop exited");
 
+    // Before the listener is dropped, as in `run_capture_loop`.
     stream.disconnect().ok();
     Ok(())
 }

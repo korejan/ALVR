@@ -1,8 +1,49 @@
 use alvr_common::prelude::*;
-use alvr_sockets::{StreamReceiver, StreamSender};
+use alvr_sockets::{SenderBuffer, StreamReceiver, StreamSender};
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::{
+    sync::mpsc as tmpsc,
+    time::{self, Instant},
+};
+
+/// Time between tries to open a device. One that failed later than that is opened again at once, as
+/// it had most likely worked until then.
+pub const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
+pub fn log_failure(what: &str, worked_for: Duration, failure: String, last_failure: &mut String) {
+    if failure != *last_failure || worked_for > DEVICE_RETRY_INTERVAL {
+        warn!("{what} stopped, trying again every few seconds: {failure}");
+        *last_failure = failure;
+    }
+}
+
+/// Plays a stream to its end with `play`, trying again when a device fails. The stream goes on
+/// without sound meanwhile.
+pub async fn play_with_retries(
+    what: &str,
+    receiver: &mut StreamReceiver<()>,
+    mut play: impl AsyncFnMut(&mut StreamReceiver<()>) -> StrResult,
+) -> StrResult {
+    let mut last_failure = String::new();
+    loop {
+        let start = Instant::now();
+        let failure = match play(receiver).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        log_failure(what, start.elapsed(), failure, &mut last_failure);
+
+        // Sound is dropped until then: a waiting packet keeps the whole block it was received into.
+        let retry_at = start + DEVICE_RETRY_INTERVAL;
+        while let Ok(packet) = time::timeout_at(retry_at, receiver.recv()).await {
+            if packet.is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
 
 #[cfg(not(target_os = "android"))]
 mod cpal_audio;
@@ -106,40 +147,38 @@ pub fn get_devices_list(
     });
 }
 
+/// Returns when the device fails or does not have the `agreed_rate`, as the default can change.
+/// `sender` can be used again and keeps its packet count. `mute` has no effect with PipeWire.
+#[cfg_attr(target_os = "android", allow(unused_variables))]
 pub async fn record_audio_loop(
     device: AudioDevice,
     channels_count: u16,
+    agreed_rate: u32,
     mute: bool,
-    sender: StreamSender<()>,
+    sender: &mut StreamSender<()>,
 ) -> StrResult {
-    #[allow(unused_variables)]
-    let (channels_count, mute, sender) = (channels_count, mute, sender);
-
     match device {
         #[cfg(not(target_os = "android"))]
         AudioDevice::Cpal(d) => {
-            cpal_audio::record_audio_loop(d, channels_count, mute, sender).await
+            cpal_audio::record_audio_loop(d, channels_count, agreed_rate, mute, sender).await
         }
         #[cfg(target_os = "linux")]
         AudioDevice::PipeWire(d) => {
-            pipewire_audio::record_audio_loop(d, channels_count, mute, sender).await
+            pipewire_audio::record_audio_loop(d, channels_count, agreed_rate, mute, sender).await
         }
         #[cfg(target_os = "android")]
         AudioDevice::None => std::future::pending().await,
     }
 }
 
+#[cfg_attr(target_os = "android", allow(unused_variables))]
 pub async fn play_audio_loop(
     device: AudioDevice,
     channels_count: u16,
     sample_rate: u32,
     config: alvr_session::AudioConfig,
-    receiver: StreamReceiver<()>,
+    receiver: &mut StreamReceiver<()>,
 ) -> StrResult {
-    #[allow(unused_variables)]
-    let (channels_count, sample_rate, config, receiver) =
-        (channels_count, sample_rate, config, receiver);
-
     match device {
         #[cfg(not(target_os = "android"))]
         AudioDevice::Cpal(d) => {
@@ -278,16 +317,42 @@ fn push_packet_samples(
     }
 }
 
+const THREAD_ENDED: &str = "The audio thread ended unexpectedly";
+
 /// Over two seconds of audio at 10 ms each, enough to reuse them after a network stall. Fixed, as
 /// a queue that grows frees memory in the audio callback.
 pub const MAX_RECYCLED_BUFFERS: usize = 256;
+
+pub async fn send_recorded_samples_loop(
+    recorded: &mut tmpsc::UnboundedReceiver<StrResult<SenderBuffer<()>>>,
+    recycled: std::sync::mpsc::SyncSender<SenderBuffer<()>>,
+    sender: &mut StreamSender<()>,
+) -> StrResult {
+    while let Some(maybe_buffer) = recorded.recv().await {
+        let mut buffer = maybe_buffer?;
+        sender.send_buffer_ref(&mut buffer).await.ok();
+        recycled.try_send(buffer).ok(); // One too many is freed here.
+    }
+
+    Err(THREAD_ENDED.into())
+}
+
+/// Waits until the audio thread, which has the other end of `channel`, has closed its device, so
+/// that it can be opened again at once.
+#[cfg(not(target_os = "android"))]
+async fn wait_for_thread_end<T>(channel: &mut tmpsc::UnboundedReceiver<T>) {
+    let end = async { while channel.recv().await.is_some() {} };
+    time::timeout(Duration::from_secs(1), end).await.ok();
+}
 
 // The receive loop is resposible for ensuring smooth transitions in case of disruptions (buffer
 // underflow, overflow, packet loss). In case the computation takes too much time, the audio
 // callback will gracefully handle an interruption, and the callback timing and sound wave
 // continuity will not be affected.
+// Returns Ok at the end of the stream, or the first of `device_failures` as an error.
 pub async fn receive_samples_loop(
-    mut receiver: StreamReceiver<()>,
+    receiver: &mut StreamReceiver<()>,
+    device_failures: &mut tmpsc::UnboundedReceiver<String>,
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
     channels_count: usize,
     batch_frames_count: usize,
@@ -298,7 +363,15 @@ pub async fn receive_samples_loop(
     let mut had_packet_loss = false;
     let frame_size = 2 * channels_count;
     loop {
-        let packet = receiver.recv().await?;
+        let packet = tokio::select! {
+            packet = receiver.recv() => packet,
+            failure = device_failures.recv() => {
+                return Err(failure.unwrap_or_else(|| THREAD_ENDED.into()));
+            }
+        };
+        let Ok(packet) = packet else {
+            return Ok(());
+        };
         // Late or duplicate sound cannot be played anymore; its gap was already handled as a loss.
         if packet.is_late {
             continue;
@@ -563,5 +636,141 @@ mod receive_tests {
             recovery.is_empty() || newest_playable < recovery[0],
             "packet 12 was queued for playback while packet 11 waits in the recovery buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use alvr_common::log;
+    use alvr_sockets::{AUDIO, SenderBuffer, StreamSocket, StreamSocketBuilder};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    // A stream whose packets have all arrived, so that the paused clock can run on.
+    async fn stream(packets: usize) -> (Arc<StreamSocket>, StreamReceiver<()>) {
+        use alvr_session::{SocketBufferSize::Default, SocketProtocol::Tcp};
+        let listener = StreamSocketBuilder::listen_for_server(0, Tcp, Default, Default)
+            .await
+            .unwrap();
+        let StreamSocketBuilder::Tcp(tcp_listener) = &listener else {
+            unreachable!()
+        };
+        let port = tcp_listener.local_addr().unwrap().port();
+        let (server, client) = tokio::join!(
+            StreamSocketBuilder::connect_to_client(LOCALHOST, port, 0, Tcp, 0, Default, Default),
+            listener.accept_from_server(LOCALHOST, 0)
+        );
+        let (server, client) = (server.unwrap(), Arc::new(client.unwrap()));
+        let receiver = client.subscribe_to_stream(AUDIO).await.unwrap();
+        let mut sender = server.request_stream(AUDIO).await.unwrap();
+        for _ in 0..packets {
+            let mut buffer = SenderBuffer::<()>::new(AUDIO, 0).unwrap();
+            buffer.encode(&()).unwrap();
+            sender.send_buffer(buffer).await.unwrap();
+        }
+        let socket = Arc::clone(&client);
+        let receive_loop = tokio::spawn(async move { socket.receive_loop().await });
+        let arrival = std::time::Instant::now(); // not the paused clock
+        while receiver.backlog() < packets {
+            assert!(
+                arrival.elapsed() < Duration::from_secs(5),
+                "packets missing"
+            );
+            tokio::task::yield_now().await;
+        }
+        receive_loop.abort();
+        receive_loop.await.unwrap_err();
+        (client, receiver)
+    }
+
+    // Plays with devices that fail after the given ms, and one more. Returns when each was opened,
+    // in ms, and how many packets were waiting then.
+    async fn play(receiver: &mut StreamReceiver<()>, devices: &[u64]) -> Vec<(u128, usize)> {
+        let start = Instant::now();
+        let opened = Mutex::new(vec![]);
+        let play = async |receiver: &mut StreamReceiver<()>| {
+            let count = {
+                let mut opened = opened.lock();
+                opened.push((start.elapsed().as_millis(), receiver.backlog()));
+                opened.len()
+            };
+            let Some(works_for) = devices.get(count - 1) else {
+                return Ok(());
+            };
+            time::sleep(Duration::from_millis(*works_for)).await;
+            fmt_e!("device {count} failed")
+        };
+        play_with_retries("Test", receiver, play).await.unwrap();
+        opened.into_inner()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_device_is_opened_again() {
+        let (_socket, mut receiver) = stream(100).await;
+        // A try every 3 s, dropping the sound of meanwhile, or at once if it had worked for longer.
+        let opened = play(&mut receiver, &[0, 0, 2000, 5000]).await;
+        assert_eq!(
+            opened,
+            [(0, 100), (3000, 0), (6000, 0), (9000, 0), (14000, 0)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_audio_thread_is_a_failure() {
+        let (_socket, mut receiver) = stream(0).await;
+        let (_, mut failures) = tmpsc::unbounded_channel();
+        let buffer = Default::default();
+        let play = receive_samples_loop(&mut receiver, &mut failures, buffer, 2, 480, 960);
+        let result = time::timeout(Duration::from_secs(1), play).await;
+        assert!(result.is_ok_and(|result| result.is_err()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_stream_ends_the_retries() {
+        let (socket, mut receiver) = stream(10).await;
+        let mut socket = Some(socket);
+        let start = Instant::now();
+        let play = async |_: &mut StreamReceiver<()>| {
+            socket.take(); // the stream ends after the packets that wait
+            fmt_e!("no device")
+        };
+        let result = play_with_retries("Test", &mut receiver, play).await;
+        assert!(result.is_ok());
+        assert!(start.elapsed() < DEVICE_RETRY_INTERVAL);
+    }
+
+    #[test]
+    fn the_same_failure_is_logged_once() {
+        static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct Logger;
+        impl log::Log for Logger {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = record.args().to_string();
+                if line.starts_with("Logged") {
+                    LOGGED.lock().push(line);
+                }
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Logger).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let mut last_failure = String::new();
+        let mut fail = |seconds, failure: &str| {
+            let worked_for = Duration::from_secs(seconds);
+            log_failure("Logged", worked_for, failure.into(), &mut last_failure);
+        };
+        for (seconds, failure) in [(0, "a"), (0, "a"), (2, "a"), (0, "b"), (0, "b"), (4, "b")] {
+            fail(seconds, failure);
+        }
+        // a, then b, then b again as the device had worked in between
+        let logged = LOGGED.lock();
+        let failures: Vec<_> = logged.iter().map(|line| &line[line.len() - 1..]).collect();
+        assert_eq!(failures, ["a", "b", "b"]);
     }
 }

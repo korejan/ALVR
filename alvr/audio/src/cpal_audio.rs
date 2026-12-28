@@ -2,7 +2,7 @@ use alvr_common::prelude::*;
 use alvr_session::{AudioConfig, AudioDeviceId, LinuxAudioBackend};
 use alvr_sockets::{AUDIO, SenderBuffer, StreamReceiver, StreamSender};
 use cpal::{
-    BufferSize, Device, Sample, SampleFormat, StreamConfig, SupportedStreamConfig,
+    Device, Sample, SampleFormat, SupportedStreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use parking_lot::Mutex;
@@ -26,7 +26,7 @@ use windows::Win32::{
 
 use crate::{
     AudioDeviceType, AudioDevicesList, MAX_RECYCLED_BUFFERS, get_next_frame_batch,
-    receive_samples_loop,
+    receive_samples_loop, send_recorded_samples_loop, wait_for_thread_end,
 };
 
 const VIRTUAL_MICROPHONE_PAIRS: &[(&str, &str)] = &[
@@ -189,6 +189,12 @@ pub fn get_windows_device_id(device: &CpalAudioDevice) -> StrResult<String> {
     get_identity(&device.inner)
 }
 
+// rodio's errors only name the step that failed, the reason is in their source.
+fn with_sources(error: impl std::error::Error) -> String {
+    let sources = iter::successors(error.source(), |e| e.source());
+    sources.fold(error.to_string(), |message, e| format!("{message}: {e}"))
+}
+
 fn get_stream_config(device: &CpalAudioDevice) -> StrResult<SupportedStreamConfig> {
     trace_err!(if device.device_type.is_output() {
         device
@@ -341,40 +347,54 @@ impl Drop for MuteGuard {
     }
 }
 
+fn is_stream_failure(error: &cpal::Error) -> bool {
+    match error.kind() {
+        // Too frequent to log: WASAPI loopback reports one every time a stream starts.
+        cpal::ErrorKind::Xrun => false,
+        cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {
+            warn!("Audio stream: {error}");
+            false
+        }
+        _ => true,
+    }
+}
+
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub async fn record_audio_loop(
     device: CpalAudioDevice,
     channels_count: u16,
+    agreed_rate: u32,
     mute: bool,
-    mut sender: StreamSender<()>,
+    sender: &mut StreamSender<()>,
 ) -> StrResult {
-    let config = get_stream_config(&device)?;
-
-    if config.channels() > 2 {
-        return fmt_e!(
-            "Audio devices with more than 2 channels are not supported. {}",
-            "Please turn off surround audio."
-        );
-    }
-
-    let sample_format = get_capture_sample_format(&config)?;
-
-    let stream_config = StreamConfig {
-        channels: config.channels(),
-        sample_rate: config.sample_rate(),
-        buffer_size: BufferSize::Default,
-    };
-
     // data_sender/receiver is the bridge between tokio and std thread
     let (data_sender, mut data_receiver) =
         tmpsc::unbounded_channel::<StrResult<SenderBuffer<()>>>();
-    let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
+    let (shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
     let (recycle_sender, recycle_receiver) =
         smpsc::sync_channel::<SenderBuffer<()>>(MAX_RECYCLED_BUFFERS);
 
     let thread_callback = {
         let data_sender = data_sender.clone();
-        move || {
+        move || -> StrResult {
+            let config = get_stream_config(&device)?;
+
+            if config.sample_rate() != agreed_rate {
+                return fmt_e!(
+                    "The sample rate is now {} Hz instead of {agreed_rate} Hz",
+                    config.sample_rate()
+                );
+            }
+
+            if config.channels() > 2 {
+                return fmt_e!(
+                    "Audio devices with more than 2 channels are not supported. \
+                    Please turn off surround audio."
+                );
+            }
+
+            let sample_format = get_capture_sample_format(&config)?;
+
             #[cfg(windows)]
             let _mute_guard = (mute && device.device_type.is_output()).then(|| {
                 MuteGuard::new(&device)
@@ -382,7 +402,7 @@ pub async fn record_audio_loop(
             });
 
             let stream = trace_err!(device.inner.build_input_stream_raw(
-                stream_config,
+                config.config(),
                 sample_format,
                 {
                     let data_sender = data_sender.clone();
@@ -403,21 +423,11 @@ pub async fn record_audio_loop(
                         data_sender.send(Ok(buffer)).ok();
                     }
                 },
-                {
-                    let data_sender = data_sender.clone();
-                    move |e| match e.kind() {
-                        // cpal 0.18 reports these through the error callback, but the stream
-                        // keeps running, so don't stop recording. Xruns can be frequent (WASAPI
-                        // loopback reports one every time a stream starts), so they aren't logged.
-                        cpal::ErrorKind::Xrun => {}
-                        cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {
-                            warn!("Audio recording: {e}");
-                        }
-                        _ => {
-                            data_sender
-                                .send(fmt_e!("Error while recording audio: {e}"))
-                                .ok();
-                        }
+                move |e| {
+                    if is_stream_failure(&e) {
+                        data_sender
+                            .send(fmt_e!("Error while recording audio: {e}"))
+                            .ok();
                     }
                 },
                 None
@@ -431,22 +441,19 @@ pub async fn record_audio_loop(
         }
     };
 
-    // use a std thread to store the stream object. The stream object must be destroyed on the same
-    // thread of creation.
+    // Using a device can block, so a std thread does it and holds the stream.
     thread::spawn(move || {
         if let Err(e) = thread_callback() {
             data_sender.send(Err(e)).ok();
         }
     });
 
-    // Receive pre-filled buffers from callback, send over network, recycle
-    while let Some(maybe_buffer) = data_receiver.recv().await {
-        let mut buffer = maybe_buffer?;
-        sender.send_buffer_ref(&mut buffer).await.ok();
-        recycle_sender.try_send(buffer).ok(); // One too many is freed here.
-    }
+    let result = send_recorded_samples_loop(&mut data_receiver, recycle_sender, sender).await;
 
-    Ok(())
+    drop(shutdown_notifier);
+    wait_for_thread_end(&mut data_receiver).await;
+
+    result
 }
 
 fn buffered_source(
@@ -485,9 +492,9 @@ pub async fn play_audio_loop(
     channels_count: u16,
     sample_rate: u32,
     config: AudioConfig,
-    receiver: StreamReceiver<()>,
+    receiver: &mut StreamReceiver<()>,
 ) -> StrResult {
-    // Size of a chunk of frames. It corresponds to the duration if a fade-in/out in frames.
+    // Size of a chunk of frames. It corresponds to the duration of a fade-in/out in frames.
     let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
 
     // Average buffer size in frames
@@ -496,16 +503,25 @@ pub async fn play_audio_loop(
 
     let sample_buffer = Arc::new(Mutex::new(VecDeque::new()));
 
-    // Store the stream in a thread (because !Send)
-    let (_shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
-    thread::spawn({
+    let (shutdown_notifier, shutdown_receiver) = smpsc::channel::<()>();
+    let (failure_sender, mut failure_receiver) = tmpsc::unbounded_channel();
+    let thread_callback = {
         let sample_buffer = Arc::clone(&sample_buffer);
+        let failure_sender = failure_sender.clone();
         move || -> StrResult {
-            let stream = trace_err!(
-                rodio::DeviceSinkBuilder::from_device(device.inner.clone())
-                    .and_then(|b| b.open_stream())
+            let error_callback = move |e| {
+                if is_stream_failure(&e) {
+                    let failure = format!("Error while playing audio: {e}");
+                    failure_sender.send(failure).ok();
+                }
+            };
+            let mut stream = trace_err!(
+                rodio::DeviceSinkBuilder::from_device(device.inner)
+                    .and_then(|b| b.with_error_callback(error_callback).open_stream())
+                    .map_err(with_sources)
             )?;
 
+            stream.log_on_drop(false); // It would print to stderr.
             stream.mixer().add(buffered_source(
                 sample_buffer,
                 channels_count,
@@ -516,16 +532,27 @@ pub async fn play_audio_loop(
             shutdown_receiver.recv().ok();
             Ok(())
         }
+    };
+    thread::spawn(move || {
+        if let Err(e) = thread_callback() {
+            failure_sender.send(e).ok();
+        }
     });
 
-    receive_samples_loop(
+    let result = receive_samples_loop(
         receiver,
+        &mut failure_receiver,
         sample_buffer,
         channels_count as _,
         batch_frames_count,
         average_buffer_frames_count,
     )
-    .await
+    .await;
+
+    drop(shutdown_notifier);
+    wait_for_thread_end(&mut failure_receiver).await;
+
+    result
 }
 
 #[cfg(test)]
