@@ -199,7 +199,7 @@ async fn client_handshake(
                 AudioDeviceType::VirtualMicrophoneInput,
             )?;
             #[cfg(not(target_os = "linux"))]
-            if game_audio_device.is_same_device(&microphone_device) {
+            if game_audio_device.is_same_device(&microphone_device)? {
                 return fmt_e!("Game audio and microphone cannot point to the same device!");
             }
         }

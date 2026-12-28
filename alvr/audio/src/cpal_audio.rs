@@ -1,4 +1,4 @@
-use alvr_common::{lazy_static, prelude::*};
+use alvr_common::prelude::*;
 use alvr_session::{AudioConfig, AudioDeviceId, LinuxAudioBackend};
 use alvr_sockets::{AUDIO, SenderBuffer, StreamReceiver, StreamSender};
 use cpal::{
@@ -16,52 +16,40 @@ use std::{
 use tokio::sync::mpsc as tmpsc;
 
 #[cfg(windows)]
+use cpal::platform::DeviceInner;
+#[cfg(windows)]
 use windows::Win32::{
-    Devices::{FunctionDiscovery::PKEY_Device_FriendlyName, Properties::DEVPKEY_Device_DeviceDesc},
-    Media::Audio::{
-        DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume, IMMDevice, IMMDeviceCollection,
-        IMMDeviceEnumerator, MMDeviceEnumerator, eAll,
-    },
-    System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        STGM_READ,
-    },
-    System::Variant::VT_LPWSTR,
-    UI::Shell::PropertiesSystem::IPropertyStore,
+    Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDevice},
+    System::Com::{CLSCTX_ALL, CoIncrementMTAUsage, CoTaskMemFree},
 };
 
 use crate::{AudioDeviceType, AudioDevicesList, get_next_frame_batch, receive_samples_loop};
 
-lazy_static! {
-    static ref VIRTUAL_MICROPHONE_PAIRS: Vec<(String, String)> = vec![
-        ("CABLE Input".into(), "CABLE Output".into()),
-        ("VoiceMeeter Input".into(), "VoiceMeeter Output".into()),
-        (
-            "VoiceMeeter Aux Input".into(),
-            "VoiceMeeter Aux Output".into()
-        ),
-        (
-            "VoiceMeeter VAIO3 Input".into(),
-            "VoiceMeeter VAIO3 Output".into()
-        ),
-    ];
-}
+const VIRTUAL_MICROPHONE_PAIRS: &[(&str, &str)] = &[
+    ("CABLE Input", "CABLE Output"),
+    ("VoiceMeeter Input", "VoiceMeeter Output"),
+    ("VoiceMeeter Aux Input", "VoiceMeeter Aux Output"),
+    ("VoiceMeeter VAIO3 Input", "VoiceMeeter VAIO3 Output"),
+];
 
-#[inline(always)]
 fn device_name(device: &Device) -> Result<String, cpal::Error> {
     device.description().map(|desc| desc.name().to_string())
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub fn get_devices_list(linux_backend: LinuxAudioBackend) -> StrResult<AudioDevicesList> {
+fn get_host(linux_backend: LinuxAudioBackend) -> StrResult<cpal::Host> {
     #[cfg(target_os = "linux")]
-    let host = match linux_backend {
-        LinuxAudioBackend::Alsa => cpal::host_from_id(cpal::HostId::Alsa).unwrap(),
-        LinuxAudioBackend::Jack => cpal::host_from_id(cpal::HostId::Jack).unwrap(),
+    return trace_err!(cpal::host_from_id(match linux_backend {
+        LinuxAudioBackend::Alsa => cpal::HostId::Alsa,
+        LinuxAudioBackend::Jack => cpal::HostId::Jack,
         LinuxAudioBackend::PipeWire => unreachable!(),
-    };
+    }));
     #[cfg(not(target_os = "linux"))]
-    let host = cpal::default_host();
+    return Ok(cpal::default_host());
+}
+
+pub fn get_devices_list(linux_backend: LinuxAudioBackend) -> StrResult<AudioDevicesList> {
+    let host = get_host(linux_backend)?;
 
     let output = trace_err!(host.output_devices())?
         .filter_map(|d| device_name(&d).ok())
@@ -79,83 +67,59 @@ pub struct CpalAudioDevice {
     device_type: AudioDeviceType,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 impl CpalAudioDevice {
     pub fn new(
         linux_backend: LinuxAudioBackend,
         id: AudioDeviceId,
         device_type: AudioDeviceType,
     ) -> StrResult<Self> {
-        #[cfg(target_os = "linux")]
-        let host = match linux_backend {
-            LinuxAudioBackend::Alsa => cpal::host_from_id(cpal::HostId::Alsa).unwrap(),
-            LinuxAudioBackend::Jack => cpal::host_from_id(cpal::HostId::Jack).unwrap(),
-            LinuxAudioBackend::PipeWire => unreachable!(),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let host = cpal::default_host();
+        let host = get_host(linux_backend)?;
 
         let device = match &id {
             AudioDeviceId::Default => match &device_type {
                 AudioDeviceType::Output => host
                     .default_output_device()
-                    .ok_or_else(|| "No output audio device found".to_owned())?,
+                    .ok_or("No output audio device found")?,
                 AudioDeviceType::Input => host
                     .default_input_device()
-                    .ok_or_else(|| "No input audio device found".to_owned())?,
+                    .ok_or("No input audio device found")?,
                 AudioDeviceType::VirtualMicrophoneInput => trace_err!(host.output_devices())?
                     .find(|d| {
-                        if let Ok(name) = device_name(d) {
+                        device_name(d).is_ok_and(|name| {
                             VIRTUAL_MICROPHONE_PAIRS
                                 .iter()
                                 .any(|(input_name, _)| name.contains(input_name))
-                        } else {
-                            false
-                        }
+                        })
                     })
-                    .ok_or_else(|| {
-                        "VB-CABLE or Voice Meeter not found. Please install or reinstall either one"
-                            .to_owned()
-                    })?,
+                    .ok_or(
+                        "VB-CABLE or Voice Meeter not found. \
+                        Please install or reinstall either one",
+                    )?,
                 AudioDeviceType::VirtualMicrophoneOutput {
                     matching_input_device_name,
                 } => {
-                    let maybe_output_name = VIRTUAL_MICROPHONE_PAIRS
+                    let (_, output_name) = VIRTUAL_MICROPHONE_PAIRS
                         .iter()
                         .find(|(input_name, _)| matching_input_device_name.contains(input_name))
-                        .map(|(_, output_name)| output_name);
-                    if let Some(output_name) = maybe_output_name {
-                        trace_err!(host.input_devices())?
-                            .find(|d| {
-                                if let Ok(name) = device_name(d) {
-                                    name.contains(output_name)
-                                } else {
-                                    false
-                                }
-                            })
-                            .ok_or_else(|| {
-                                "Matching output microphone not found. Did you rename it?"
-                                    .to_owned()
-                            })?
-                    } else {
-                        return fmt_e!(
-                            "Selected input microphone device is unknown. {}",
-                            "Please manually select the matching output microphone device."
-                        );
-                    }
+                        .ok_or(
+                            "Selected input microphone device is unknown. \
+                            Please manually select the matching output microphone device.",
+                        )?;
+                    trace_err!(host.input_devices())?
+                        .find(|d| device_name(d).is_ok_and(|name| name.contains(output_name)))
+                        .ok_or("Matching output microphone not found. Did you rename it?")?
                 }
             },
-            AudioDeviceId::Name(name_substring) => trace_err!(host.devices())?
-                .find(|d| {
-                    if let Ok(name) = device_name(d) {
-                        name.to_lowercase().contains(&name_substring.to_lowercase())
-                    } else {
-                        false
-                    }
-                })
-                .ok_or_else(|| {
-                    format!("Cannot find audio device which name contains \"{name_substring}\"")
-                })?,
+            AudioDeviceId::Name(name_substring) => {
+                let substring = name_substring.to_lowercase();
+                trace_err!(host.devices())?
+                    .find(|d| {
+                        device_name(d).is_ok_and(|name| name.to_lowercase().contains(&substring))
+                    })
+                    .ok_or_else(|| {
+                        format!("Cannot find audio device which name contains \"{name_substring}\"")
+                    })?
+            }
             AudioDeviceId::Index(index) => trace_err!(host.devices())?
                 .nth(*index as usize - 1)
                 .ok_or_else(|| format!("Cannot find audio device at index {index}"))?,
@@ -168,113 +132,57 @@ impl CpalAudioDevice {
         })
     }
 
-    #[inline(always)]
     pub fn name(&self) -> StrResult<String> {
         trace_err!(device_name(&self.inner))
     }
 
-    #[inline(always)]
-    pub fn is_same_device(&self, other: &Self) -> bool {
-        if let (Ok(name1), Ok(name2)) = (self.name(), other.name()) {
-            name1 == name2
-        } else {
-            false
-        }
+    pub fn is_same_device(&self, other: &Self) -> StrResult<bool> {
+        Ok(get_identity(&self.inner)? == get_identity(&other.inner)?)
+    }
+}
+
+// Names may not be unique. cpal's `id()` and `device_by_id()` are no help: they leak memory on
+// Windows and miss some ALSA devices.
+#[cfg(not(windows))]
+fn get_identity(device: &Device) -> StrResult<&Device> {
+    Ok(device)
+}
+
+// The endpoint ID: cpal's `==` panics if Windows fails. The default device has the ID of the
+// device it stands for.
+#[cfg(windows)]
+fn get_identity(device: &Device) -> StrResult<String> {
+    unsafe {
+        let id_pwstr = trace_err!(get_endpoint(device)?.GetId())?;
+        let id_str = id_pwstr.to_string();
+        CoTaskMemFree(Some(id_pwstr.0 as _));
+
+        trace_err!(id_str)
     }
 }
 
 #[cfg(windows)]
-/// # Safety
-/// `key` must point to a valid `PROPERTYKEY` or a structurally compatible type
-/// such as `DEVPROPKEY`.
-unsafe fn get_device_property_string(
-    property_store: &IPropertyStore,
-    key: *const windows::Win32::Foundation::PROPERTYKEY,
-) -> Option<String> {
-    unsafe {
-        let prop_variant = property_store.GetValue(key).ok()?;
-        if prop_variant.vt() != VT_LPWSTR {
-            return None;
+fn get_endpoint(device: &Device) -> StrResult<IMMDevice> {
+    // Initializes COM for all threads. Never undone, as any thread may still use a device.
+    static IS_COM_ON: Mutex<bool> = Mutex::new(false);
+    {
+        let mut is_com_on = IS_COM_ON.lock();
+        if !*is_com_on {
+            trace_err!(unsafe { CoIncrementMTAUsage() })?;
+            *is_com_on = true;
         }
-        prop_variant
-            .Anonymous
-            .Anonymous
-            .Anonymous
-            .pwszVal
-            .to_string()
-            .ok()
     }
-}
 
-#[cfg(windows)]
-fn get_windows_device(device: &CpalAudioDevice) -> StrResult<IMMDevice> {
-    let dev_name = trace_err!(device.name())?;
-
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-        let mm_device_enumerator: IMMDeviceEnumerator =
-            trace_err!(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL))?;
-
-        let mm_device_collection: IMMDeviceCollection =
-            trace_err!(mm_device_enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE))?;
-
-        let count = trace_err!(mm_device_collection.GetCount())?;
-
-        for i in 0..count {
-            let mm_device: IMMDevice = trace_err!(mm_device_collection.Item(i))?;
-
-            let property_store: IPropertyStore =
-                trace_err!(mm_device.OpenPropertyStore(STGM_READ))?;
-
-            // cpal 0.18 prefers PKEY_Device_FriendlyName, falling back to
-            // DEVPKEY_Device_DeviceDesc. Match the same logic so the name
-            // returned by cpal's description().name() can be found here.
-            let mm_device_name =
-                get_device_property_string(&property_store, &PKEY_Device_FriendlyName).or_else(
-                    || {
-                        get_device_property_string(
-                            &property_store,
-                            &DEVPKEY_Device_DeviceDesc as *const _ as *const _,
-                        )
-                    },
-                );
-
-            if mm_device_name.as_ref() == Some(&dev_name) {
-                return Ok(mm_device);
-            }
-        }
-
-        fmt_e!("No device found with specified name")
+    match device.as_inner() {
+        DeviceInner::Wasapi(device) => trace_none!(device.immdevice()),
+        #[allow(unreachable_patterns)] // cpal has other hosts if their features are enabled
+        _ => fmt_e!("Not a WASAPI device"),
     }
 }
 
 #[cfg(windows)]
 pub fn get_windows_device_id(device: &CpalAudioDevice) -> StrResult<String> {
-    unsafe {
-        let mm_device = get_windows_device(device)?;
-
-        let id_pwstr = trace_err!(mm_device.GetId())?;
-        let id_str = trace_err!(id_pwstr.to_string())?;
-        CoTaskMemFree(Some(id_pwstr.0 as _));
-
-        Ok(id_str)
-    }
-}
-
-// device must be an output device
-#[cfg(windows)]
-fn set_mute_windows_device(device: &CpalAudioDevice, mute: bool) -> StrResult {
-    unsafe {
-        let mm_device = get_windows_device(device)?;
-
-        let endpoint_volume: IAudioEndpointVolume =
-            trace_err!(mm_device.Activate(CLSCTX_ALL, None))?;
-
-        trace_err!(endpoint_volume.SetMute(mute, std::ptr::null()))?;
-    }
-
-    Ok(())
+    get_identity(&device.inner)
 }
 
 fn get_stream_config(device: &CpalAudioDevice) -> StrResult<SupportedStreamConfig> {
@@ -409,19 +317,34 @@ fn convert_capture_data(
 }
 
 pub fn get_sample_rate(device: &CpalAudioDevice) -> StrResult<u32> {
-    let config = get_stream_config(device)?;
-    Ok(config.sample_rate())
+    Ok(get_stream_config(device)?.sample_rate())
+}
+
+// Holds the very device it muted, as the default device can change meanwhile.
+#[cfg(windows)]
+struct MuteGuard(IAudioEndpointVolume);
+
+#[cfg(windows)]
+impl MuteGuard {
+    // Also takes a device that is already muted, and unmutes it at the end: the mute can be left
+    // over from a session that ended early.
+    fn new(device: &CpalAudioDevice) -> StrResult<Self> {
+        unsafe {
+            let volume: IAudioEndpointVolume =
+                trace_err!(get_endpoint(&device.inner)?.Activate(CLSCTX_ALL, None))?;
+            trace_err!(volume.SetMute(true, std::ptr::null()))?;
+
+            Ok(Self(volume))
+        }
+    }
 }
 
 #[cfg(windows)]
-struct MuteGuard<'a> {
-    device: &'a CpalAudioDevice,
-}
-
-#[cfg(windows)]
-impl<'a> Drop for MuteGuard<'a> {
+impl Drop for MuteGuard {
     fn drop(&mut self) {
-        set_mute_windows_device(self.device, false).ok();
+        if let Err(e) = unsafe { self.0.SetMute(false, std::ptr::null()) } {
+            warn!("Failed to unmute the output device: {e}");
+        }
     }
 }
 
@@ -459,12 +382,10 @@ pub async fn record_audio_loop(
         let data_sender = data_sender.clone();
         move || {
             #[cfg(windows)]
-            let _mute_guard = if mute && device.device_type.is_output() {
-                set_mute_windows_device(&device, true).ok();
-                Some(MuteGuard { device: &device })
-            } else {
-                None
-            };
+            let _mute_guard = (mute && device.device_type.is_output()).then(|| {
+                MuteGuard::new(&device)
+                    .inspect_err(|e| warn!("Failed to mute the output device: {e}"))
+            });
 
             let stream = trace_err!(device.inner.build_input_stream_raw(
                 stream_config,

@@ -50,22 +50,14 @@ impl AudioDevice {
         #[cfg(target_os = "linux")]
         return match linux_backend {
             alvr_session::LinuxAudioBackend::Alsa | alvr_session::LinuxAudioBackend::Jack => {
-                Ok(Self::Cpal(cpal_audio::CpalAudioDevice::new(
-                    linux_backend,
-                    id,
-                    device_type,
-                )?))
+                cpal_audio::CpalAudioDevice::new(linux_backend, id, device_type).map(Self::Cpal)
             }
-            alvr_session::LinuxAudioBackend::PipeWire => Ok(Self::PipeWire(
-                pipewire_audio::PipeWireAudioDevice::new(id, device_type)?,
-            )),
+            alvr_session::LinuxAudioBackend::PipeWire => {
+                pipewire_audio::PipeWireAudioDevice::new(id, device_type).map(Self::PipeWire)
+            }
         };
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        return Ok(Self::Cpal(cpal_audio::CpalAudioDevice::new(
-            linux_backend,
-            id,
-            device_type,
-        )?));
+        return cpal_audio::CpalAudioDevice::new(linux_backend, id, device_type).map(Self::Cpal);
         #[cfg(target_os = "android")]
         return Ok(Self::None);
     }
@@ -82,15 +74,15 @@ impl AudioDevice {
     }
 
     #[allow(unreachable_patterns)]
-    pub fn is_same_device(&self, other: &Self) -> bool {
+    pub fn is_same_device(&self, other: &Self) -> StrResult<bool> {
         match (self, other) {
             #[cfg(not(target_os = "android"))]
             (Self::Cpal(d1), Self::Cpal(d2)) => d1.is_same_device(d2),
             #[cfg(target_os = "linux")]
             (Self::PipeWire(d1), Self::PipeWire(d2)) => d1.is_same_device(d2),
             #[cfg(target_os = "android")]
-            (Self::None, Self::None) => true,
-            _ => false,
+            (Self::None, Self::None) => Ok(true),
+            _ => Ok(false),
         }
     }
 }

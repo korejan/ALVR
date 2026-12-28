@@ -92,8 +92,8 @@ impl PipeWireAudioDevice {
     }
 
     /// Checks if two devices refer to the same audio endpoint.
-    pub fn is_same_device(&self, other: &Self) -> bool {
-        self.name == other.name
+    pub fn is_same_device(&self, other: &Self) -> StrResult<bool> {
+        Ok(self.name == other.name)
     }
 }
 
