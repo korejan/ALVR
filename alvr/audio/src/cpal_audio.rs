@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use rodio::Source;
 use std::{
     collections::VecDeque,
+    iter,
     num::NonZero,
     sync::{Arc, mpsc as smpsc},
     thread,
@@ -448,54 +449,35 @@ pub async fn record_audio_loop(
     Ok(())
 }
 
-struct StreamingSource {
+fn buffered_source(
     sample_buffer: Arc<Mutex<VecDeque<f32>>>,
-    current_batch: Vec<f32>,
-    current_batch_cursor: usize,
-    channels_count: usize,
+    channels_count: u16,
     sample_rate: u32,
     batch_frames_count: usize,
-}
-
-impl Source for StreamingSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> NonZero<u16> {
-        NonZero::new(self.channels_count as u16).unwrap()
-    }
-
-    fn sample_rate(&self) -> NonZero<u32> {
-        NonZero::new(self.sample_rate).unwrap()
-    }
-
-    fn total_duration(&self) -> Option<std::time::Duration> {
-        None
-    }
-}
-
-impl Iterator for StreamingSource {
-    type Item = f32;
-
-    #[inline]
-    fn next(&mut self) -> Option<f32> {
-        if self.current_batch_cursor == 0 {
+) -> impl Source {
+    let mut batch = Vec::with_capacity(batch_frames_count * channels_count as usize);
+    let mut cursor = 0;
+    let samples = iter::from_fn(move || {
+        if cursor == batch.len() {
             get_next_frame_batch(
-                &mut self.sample_buffer.lock(),
-                self.channels_count,
-                self.batch_frames_count,
-                &mut self.current_batch,
+                &mut sample_buffer.lock(),
+                channels_count as _,
+                batch_frames_count,
+                &mut batch,
             );
+            cursor = 0;
         }
-
-        let sample = self.current_batch[self.current_batch_cursor];
-
-        self.current_batch_cursor =
-            (self.current_batch_cursor + 1) % (self.batch_frames_count * self.channels_count);
+        let sample = batch[cursor];
+        cursor += 1;
 
         Some(sample)
-    }
+    });
+
+    rodio::source::from_iter(
+        samples,
+        NonZero::new(channels_count).unwrap(),
+        NonZero::new(sample_rate).unwrap(),
+    )
 }
 
 pub async fn play_audio_loop(
@@ -524,15 +506,12 @@ pub async fn play_audio_loop(
                     .and_then(|b| b.open_stream())
             )?;
 
-            let source = StreamingSource {
+            stream.mixer().add(buffered_source(
                 sample_buffer,
-                current_batch: Vec::with_capacity(batch_frames_count * channels_count as usize),
-                current_batch_cursor: 0,
-                channels_count: channels_count as _,
+                channels_count,
                 sample_rate,
                 batch_frames_count,
-            };
-            stream.mixer().add(source);
+            ));
 
             shutdown_receiver.recv().ok();
             Ok(())
