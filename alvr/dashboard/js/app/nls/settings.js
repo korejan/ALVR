@@ -340,6 +340,9 @@ define({
         "_root_connection_aggressiveKeyframeResend.name": "Aggressive keyframe resend",
         "_root_connection_aggressiveKeyframeResend.description":
             "Decrease minimum interval between keyframes from 100 ms to 5 ms. \nUsed only when packet loss is detected. \nImproves experience on networks with packet loss.",
+        "_root_connection_enableFec.name": "Forward error correction (FEC)", // adv
+        "_root_connection_enableFec.description":
+            "Sends extra data that replaces lost video packets. \nCan only be turned off with the TCP protocol. With UDP it is always used: most keyframes would not arrive without it.", // adv
         "_root_connection_onConnectScript.name": "On connect script",
         "_root_connection_onConnectScript.description":
             "This script/executable will be run asynchronously when headset connects.\nEnvironment variable ACTION will be set to &#34;connect&#34; (without quotes).",

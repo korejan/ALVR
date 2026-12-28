@@ -13,7 +13,8 @@ use alvr_common::{
     semver::Version,
 };
 use alvr_session::{
-    CodecType, FrameSize, OpenvrConfig, OpenvrPropValue, OpenvrPropertyKey, ServerEvent,
+    CodecType, FrameSize, OpenvrConfig, OpenvrPropValue, OpenvrPropertyKey, ServerEvent, Settings,
+    SocketProtocolDefaultVariant,
 };
 use alvr_sockets::{
     AUDIO, CONTROL_SILENCE_TIMEOUT, ClientConfigPacket, ClientControlPacket, ControlBuffer,
@@ -90,11 +91,11 @@ async fn client_discovery(auto_trust_clients: bool) -> StrResult<ClientId> {
 }
 
 struct ConnectionInfo {
+    settings: Settings,
     client_ip: IpAddr,
     client_on_same_host: bool,
     game_audio_sample_rate: u32,
     client_microphone_sample_rate: u32,
-    version: Option<Version>,
     control_sender: ControlSocketSender<ServerControlPacket>,
     control_receiver: ControlSocketReceiver<ClientControlPacket>,
 }
@@ -138,7 +139,25 @@ async fn client_handshake(
         .await
         .map_err(|e| format!("Error while waiting for the headset info: {e}"))?;
 
-    let settings = SESSION_MANAGER.lock().get().to_settings();
+    // One copy for the whole connection, as the settings can change meanwhile.
+    let mut session = SESSION_MANAGER.lock().get().clone();
+
+    // Without FEC a frame is a single datagram, and most keyframes are too large for one.
+    let connection = &mut session.session_settings.connection;
+    if !connection.enable_fec
+        && !matches!(
+            connection.stream_protocol.variant,
+            SocketProtocolDefaultVariant::Tcp
+        )
+    {
+        connection.enable_fec = true;
+        warn!(
+            "Using FEC although it is turned off: over UDP most keyframes are too large without \
+            it. Use the TCP protocol to stream without FEC."
+        );
+    }
+
+    let settings = session.to_settings();
 
     let (eye_width, eye_height) = match settings.video.render_resolution {
         FrameSize::Scale(scale) => (
@@ -214,7 +233,7 @@ async fn client_handshake(
 
     let client_config = ClientConfigPacket {
         session_desc: {
-            let mut session = SESSION_MANAGER.lock().get().clone();
+            let mut session = session.clone();
             if cfg!(target_os = "linux") {
                 session.session_settings.video.foveated_rendering.enabled = false;
             }
@@ -227,14 +246,14 @@ async fn client_handshake(
         fps,
         game_audio_sample_rate,
         reserved: "".into(),
-        server_version: version.clone(),
+        server_version: version,
     };
     proto_socket.send(&client_config).await?;
 
     let client_on_same_host = proto_socket.is_peer_on_same_host()?;
     let (mut control_sender, control_receiver) = proto_socket.split();
 
-    let session_settings = SESSION_MANAGER.lock().get().session_settings.clone();
+    let session_settings = &session.session_settings;
 
     let controller_pose_offset = match settings.headset.controllers {
         Switch::Enabled(content) => {
@@ -528,11 +547,11 @@ async fn client_handshake(
     }
 
     Ok(ConnectionInfo {
+        settings: session.to_settings(),
         client_ip,
         client_on_same_host,
         game_audio_sample_rate,
         client_microphone_sample_rate: headset_info.microphone_sample_rate,
-        version,
         control_sender,
         control_receiver,
     })
@@ -668,11 +687,11 @@ async fn connection_pipeline() -> StrResult {
     };
 
     let ConnectionInfo {
+        settings,
         client_ip,
         client_on_same_host,
         game_audio_sample_rate,
         client_microphone_sample_rate,
-        version: _,
         control_sender,
         mut control_receiver,
     } = connection_info;
@@ -693,8 +712,6 @@ async fn connection_pipeline() -> StrResult {
             return fmt_e!("Error while waiting for stream ack: {e}");
         }
     }
-
-    let settings = SESSION_MANAGER.lock().get().to_settings();
 
     let stream_socket = tokio::select! {
         res = StreamSocketBuilder::connect_to_client(
