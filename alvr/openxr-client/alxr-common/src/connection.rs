@@ -136,22 +136,23 @@ async fn connection_pipeline(
 
     println!("host_name: {0}", handshake_packet.version);
 
-    let (mut proto_socket, server_ip) = tokio::select! {
-        res = connection_utils::announce_client_loop(handshake_packet) => {
-            match res? {
-                ConnectionError::ServerMessage(message) => {
+    // Goes on after an answer: that server may not be the one that connects.
+    let announce = async {
+        loop {
+            match connection_utils::announce_client_loop(handshake_packet.clone()).await {
+                Ok(ConnectionError::ServerMessage(message)) => {
                     info!("Server response: {:?}", message);
                     println!("Server response: {:?}", message);
                     let message_str = match message {
                         ServerHandshakePacket::ClientUntrusted => CLIENT_UNTRUSTED_MESSAGE,
-                        ServerHandshakePacket::IncompatibleVersions =>
-                            INCOMPATIBLE_VERSIONS_MESSAGE,
+                        ServerHandshakePacket::IncompatibleVersions => {
+                            INCOMPATIBLE_VERSIONS_MESSAGE
+                        }
                     };
                     //set_loading_message(&*java_vm, &*activity_ref, hostname, message_str)?;
                     println!("{0}", message_str);
-                    return Ok(());
                 }
-                ConnectionError::NetworkUnreachable => {
+                Ok(ConnectionError::NetworkUnreachable) => {
                     info!("Network unreachable");
                     println!("Network unreachable");
                     //set_loading_message(
@@ -171,10 +172,16 @@ async fn connection_pipeline(
                     // )
                     // .ok();
                     println!("{0}", INITIAL_MESSAGE);
-                    return Ok(());
+                    continue;
                 }
+                // Also a packet that is too large (Windows) or a network that goes away (Android).
+                Err(e) => warn!("Announcing the client failed: {e}"),
             }
-        },
+            time::sleep(RETRY_CONNECT_MIN_INTERVAL).await;
+        }
+    };
+    let (mut proto_socket, server_ip) = tokio::select! {
+        _ = announce => unreachable!(),
         pair = async {
             loop {
                 if let Ok(pair) = ProtoControlSocket::connect_to(PeerType::Server).await {
