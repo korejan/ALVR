@@ -29,6 +29,7 @@ use settings_schema::Switch;
 use std::{
     future,
     net::IpAddr,
+    ops::RangeInclusive,
     process::Command,
     str::FromStr,
     sync::{Arc, mpsc as smpsc},
@@ -46,9 +47,61 @@ const NETWORK_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 const CLEANUP_PAUSE: Duration = Duration::from_millis(500);
 // A discovered client is already listening; unreachable this long means it left or moved.
 const DISCOVERED_CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Direct3D 11 has no larger textures.
+const TEXTURE_SIZES: RangeInclusive<u32> = 1..=16384;
+const REFRESH_RATES: RangeInclusive<f32> = 1.0..=1000.0;
+const MICROPHONE_RATES: RangeInclusive<u32> = 8000..=384_000;
 
 fn align32(value: f32) -> u32 {
     ((value / 32.).ceil() * 32.) as u32
+}
+
+fn check_eye_sizes((video_w, video_h): (u32, u32), (target_w, target_h): (u32, u32)) -> StrResult {
+    let textures = [
+        ("video of both eyes", video_w.saturating_mul(2), video_h),
+        ("game's picture for each eye", target_w, target_h),
+    ];
+    for (name, width, height) in textures {
+        if !TEXTURE_SIZES.contains(&width) || !TEXTURE_SIZES.contains(&height) {
+            return fmt_e!(
+                "Change the video resolution: the {name} would be {width}x{height}, but has to be \
+                between 1x1 and {max}x{max}",
+                max = TEXTURE_SIZES.end()
+            );
+        }
+    }
+    Ok(())
+}
+
+// The driver divides by the rate: a saved 0 would crash SteamVR at every start.
+fn choose_refresh_rate(offered: &[f32], preferred: f32) -> f32 {
+    let closest = offered
+        .iter()
+        .copied()
+        .filter(|rate| REFRESH_RATES.contains(rate))
+        .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()));
+
+    let Some(rate) = closest else {
+        let rate = preferred.clamp(*REFRESH_RATES.start(), *REFRESH_RATES.end());
+        warn!("The client offers no usable refresh rate. Using {rate}Hz");
+        return rate;
+    };
+    if rate != preferred {
+        warn!("Chosen refresh rate not supported. Using {rate}Hz");
+    }
+    rate
+}
+
+// The client tells 0 if it does not know its rate.
+fn choose_microphone_rate(told: u32, configured: u32) -> u32 {
+    if MICROPHONE_RATES.contains(&told) {
+        return told;
+    }
+    let rate = configured.clamp(*MICROPHONE_RATES.start(), *MICROPHONE_RATES.end());
+    if told != 0 {
+        warn!("The client's microphone rate of {told}Hz is not usable. Using {rate}Hz");
+    }
+    rate
 }
 
 fn mbits_to_bytes(value: u64) -> u32 {
@@ -179,25 +232,15 @@ async fn client_handshake(
     let target_eye_width = align32(eye_width);
     let target_eye_height = align32(eye_height);
 
-    let fps = {
-        let mut best_match = 0_f32;
-        let mut min_diff = f32::MAX;
-        for rr in &headset_info.available_refresh_rates {
-            let diff = (*rr - settings.video.preferred_fps).abs();
-            if diff < min_diff {
-                best_match = *rr;
-                min_diff = diff;
-            }
-        }
-        best_match
-    };
+    check_eye_sizes(
+        (video_eye_width, video_eye_height),
+        (target_eye_width, target_eye_height),
+    )?;
 
-    if !headset_info
-        .available_refresh_rates
-        .contains(&settings.video.preferred_fps)
-    {
-        warn!("Chosen refresh rate not supported. Using {fps}Hz");
-    }
+    let fps = choose_refresh_rate(
+        &headset_info.available_refresh_rates,
+        settings.video.preferred_fps,
+    );
 
     let dashboard_url = format!(
         "http://{server_ip}:{}/",
@@ -843,11 +886,7 @@ async fn connection_pipeline() -> StrResult {
         let linux_backend = settings.audio.linux_backend;
         let input_device_id = desc.input_device_id;
 
-        let sample_rate = if client_microphone_sample_rate != 0 {
-            client_microphone_sample_rate
-        } else {
-            desc.sample_rate
-        };
+        let sample_rate = choose_microphone_rate(client_microphone_sample_rate, desc.sample_rate);
         let config = desc.config;
 
         Box::pin(async move {
@@ -1338,5 +1377,58 @@ pub async fn connection_lifecycle_loop() {
             },
             time::sleep(RETRY_CONNECT_MIN_INTERVAL),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sizes_that_fit_a_texture_are_accepted() {
+        let ok = (1824, 1920);
+        for (video, target) in [(ok, ok), ((1, 1), (1, 1)), ((8192, 16384), (16384, 16384))] {
+            assert!(check_eye_sizes(video, target).is_ok());
+        }
+        for size in [
+            (0, 1920),
+            (1824, 0),
+            (16385, 1920),
+            (1824, 16385),
+            (u32::MAX, 1920),
+        ] {
+            assert!(check_eye_sizes(size, ok).is_err());
+            assert!(check_eye_sizes(ok, size).is_err());
+        }
+        // Both eyes together are too wide, which the message has to show.
+        let error = check_eye_sizes((8193, 1920), ok).unwrap_err();
+        assert!(error.contains("16386x1920") && error.contains("16384x16384"));
+    }
+
+    #[test]
+    fn the_closest_usable_refresh_rate_is_chosen() {
+        let offered = [f32::NAN, 0., 72., 80., 120., f32::INFINITY];
+        for (preferred, chosen) in [(72., 72.), (90., 80.), (100., 80.), (144., 120.), (0., 72.)] {
+            assert_eq!(choose_refresh_rate(&offered, preferred), chosen);
+        }
+    }
+
+    #[test]
+    fn unusable_refresh_rates_are_ignored() {
+        for rate in [0., 0.5, -90., 1e30, f32::NAN, f32::INFINITY] {
+            assert_eq!(choose_refresh_rate(&[rate], 90.), 90.);
+        }
+        assert_eq!(choose_refresh_rate(&[], 0.), 1.);
+    }
+
+    #[test]
+    fn only_a_usable_microphone_rate_is_taken_from_the_client() {
+        for rate in [8000, 16000, 48000, 384_000] {
+            assert_eq!(choose_microphone_rate(rate, 44100), rate);
+        }
+        for rate in [0, 50, 7999, 384_001, u32::MAX] {
+            assert_eq!(choose_microphone_rate(rate, 44100), 44100);
+        }
+        assert_eq!(choose_microphone_rate(0, 0), 8000);
     }
 }
