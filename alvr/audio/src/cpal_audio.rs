@@ -210,17 +210,22 @@ fn with_sources(error: impl std::error::Error) -> String {
 }
 
 fn get_stream_config(device: &CpalAudioDevice) -> StrResult<SupportedStreamConfig> {
-    trace_err!(if device.device_type.is_output() {
-        device
-            .inner
-            .default_output_config()
-            .or_else(|_| device.inner.default_input_config())
+    let output: fn(&Device) -> _ = Device::default_output_config;
+    let input: fn(&Device) -> _ = Device::default_input_config;
+    let (first, other) = if device.device_type.is_output() {
+        (output, input)
     } else {
-        device
-            .inner
-            .default_input_config()
-            .or_else(|_| device.inner.default_output_config())
-    })
+        (input, output)
+    };
+
+    // Some devices only have the other direction. Different errors are both shown, as they do not
+    // always tell which one has the reason: ALSA reports a missing direction as a missing device.
+    trace_err!(
+        first(&device.inner).or_else(|e| match other(&device.inner) {
+            Err(other_e) if other_e != e => Err(format!("{e} / {other_e}")),
+            config => config.map_err(|e| e.to_string()),
+        })
+    )
 }
 
 fn get_capture_sample_format(config: &SupportedStreamConfig) -> StrResult<SampleFormat> {
